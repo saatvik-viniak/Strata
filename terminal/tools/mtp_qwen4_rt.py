@@ -94,7 +94,12 @@ def main() -> int:
         return vals(name).reshape(ne1, ne0)
 
     def raw_bytes(name: str) -> bytes:
-        return np.ascontiguousarray(T[name].data).tobytes()
+        """Raw bytes for a Q8_0 tensor; any other quant type is dequantized and requantized to Q8_0
+        (the published sidecar is all-Q8_0, Heretic's dense tensors are Q4_K/Q6_K)."""
+        t = T[name]
+        if int(t.tensor_type) == int(Q.Q8_0):
+            return np.ascontiguousarray(t.data).tobytes()
+        return q8_0(vals(name).reshape(-1))
 
     def norm_values(name: str) -> np.ndarray:
         v = vals(name)
@@ -167,15 +172,21 @@ def main() -> int:
 
     dense_bytes = o.close()
 
-    # ---- routed experts: Q8_0 gate/up/down per expert -> the native [gate | up | down] blob
+    # ---- routed experts: gate/up/down per expert -> the native [gate | up | down] blob
+    # The engine's native expert kernels take any supported quant pair (is_iq: Q8_0/Q4_K/Q5_K/Q6_K/IQ*),
+    # declared in experts.txt; the published sidecar is all-Q8_0, Heretic's is gate/up Q4_K + down Q6_K.
+    SUPPORTED = {8, 12, 13, 14}  # Q8_0, Q4_K, Q5_K, Q6_K
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
-    for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
+    gtype, utype, dtype = int(gt.tensor_type), int(ut.tensor_type), int(dt.tensor_type)
+    if gtype != utype:
+        raise SystemExit(f"gate experts are type {gtype} but up experts are {utype}: the blob needs one gu_type")
+    for t, name, ty in ((gt, "gate", gtype), (dt, "down", dtype)):
+        if ty not in SUPPORTED:
+            raise SystemExit(f"{name} experts are type {ty}, not in {sorted(SUPPORTED)}")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    gu_row = (h // 32) * 34
-    d_row = (ff // 32) * 34
+    gu_row = np.ascontiguousarray(gt.data).nbytes // (ff * ne)
+    d_row = np.ascontiguousarray(dt.data).nbytes // (h * ne)
     gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, gu_row)
     ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, gu_row)
     dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, d_row)
@@ -187,8 +198,8 @@ def main() -> int:
             f.write(dbytes[e].tobytes())
     (out / "experts.txt").write_text(
         "format native\n"
-        f"gu_type {int(Q.Q8_0)}\n"
-        f"d_type {int(Q.Q8_0)}\n"
+        f"gu_type {gtype}\n"
+        f"d_type {dtype}\n"
         f"n_expert {ne}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"

@@ -73,6 +73,8 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-12-04: RTX 4060 Ti 16 GB (sm_89), i5-9600K, 64 GB RAM](bench-results/2026-12-04-community-rtx-4060-ti-qwen4-35b-a3b-heretic/README.md):
+  the qwen4-35b-a3b branch (PR #7774), q4_lite, Heretic IQ4_XS (a community finetune, single-file GGUF with its own PLE table and MTP sidecar), 32K context, int8 KV, MTP --spec 4: chat decode 53.6 tok/s, agent decode 71.5 tok/s (60.2-91.7), 16K prompt 2,223 tok/s, expert cache ~97 %; first sm_89 data point and a patch for `mtp_qwen4_rt.py` that accepts non-Q8_0 (Q4_K/Q6_K) sidecars.
 
 ## Run the standard benchmark
 
