@@ -43,6 +43,11 @@ static_assert(LR % 32 == 0, "up reads LR / 8 uint4 per lane pair");
 static_assert(LR % (2 * WV) == 0, "the a8 inject row is rg = LR / (RW * WV)");
 static_assert(N % UC == 0, "up covers N in UC columns");
 static_assert(8 * UC <= TH, "T * UC lanes fit a block, the threads read one token each up to 8");
+constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 136 on q4_lite, 168 on Flash-Next
+// a fused launch runs up_body for block b < UB only: the grid must reach every up column block
+constexpr bool kFusedCoversColumns = UB <= kFusedBlocks;
+// part (2*HC*PR floats per token) and ss (2*HC) must stay inside the xn_ scratch the read is given (hc*n_embd per token)
+constexpr bool kScratchWithinContract = 2 * (LR + HC + 1) <= N;
 
 unsigned* g_gr_bar[64] = {};
 int g_gr_can_fuse[64] = {};   // 0 unknown, 1 no, 2 yes
@@ -533,8 +538,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
     if (sb) gpu_stamp(sb, si, st);
     if (m.a[0].s_down != nullptr && m.a[0].s_up != nullptr) {
         const bool fused_req = gr_fused_requested();
-        constexpr int kFusedBlocks = (LR / (2 * WV) + 1) * 2 * HC;  // 136 on q4_lite, 168 on Flash-Next
-        if (fused_req && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
+        if (fused_req && kFusedCoversColumns && m.bar != nullptr && sb == nullptr && dev >= 0 && dev < 64) {
             if (g_gr_can_fuse[dev] == 0) {
                 int cus = 0, per = 0;
                 cudaDeviceGetAttribute(&cus, cudaDevAttrMultiProcessorCount, dev);
@@ -565,6 +569,7 @@ void launch_gr(const RdnaGr& m, cudaStream_t st, unsigned long long* sb, int si,
 }  // namespace
 
 bool rdna_gr_enabled() {
+    if constexpr (!kScratchWithinContract) return false;   // part + ss would not fit the xn_ scratch fp32 float count the read is given
     static const int env = [] {
         if (const char* v = std::getenv("STRATA_GR_RDNA")) return v[0] == '1' ? 1 : 0;
         if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
