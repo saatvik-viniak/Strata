@@ -19,6 +19,7 @@
 //      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
 //   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
 //      Asserted as a property, not as a value, because that is what the source comment claims.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -26,6 +27,7 @@
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <algorithm>
 #include <cstdlib>
@@ -33,6 +35,10 @@
 #include <random>
 #include <string>
 #include <vector>
+
+namespace strata::kernels {
+bool rdna_gr_enabled();   // rdna_gr.cu: the RDNA read (HIP: STRATA_GR_RDNA=1, or STRATA_HIP_FAST_DEC on gfx11/gfx12)
+}
 
 namespace {
 
@@ -276,9 +282,15 @@ int scalar_activation_contract() {
 }
 
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
-                           const uint16_t* d_inject, float eps) {
+                           const uint16_t* d_inject, float eps, const std::vector<float>& norm,
+                           const std::vector<float>& down, const std::vector<float>& up, const std::vector<float>& inject) {
     using namespace strata::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    // the fused read is compiled for one shape (fused_gr.cu, rdna_gr.cu): test it at that shape
+    constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc;
+    constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr, D = N * HC, T = kFusedGrMaxT;
+    // STRATA_GR_FUSED=1: fused_gr_check makes the one-launch read's barrier and picks the read variant; do it before
+    // the first launch so every run below uses the same read
+    if (const char* f = std::getenv("STRATA_GR_FUSED"); f != nullptr && f[0] == '1') fused_gr_check();
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -340,10 +352,14 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     // the split read (STRATA_GR_V3=1) sums in another order than the single-token kernel: equal within float
     // rounding, not to the bit, so it is compared with a relative tolerance; the default kernels bit for bit
     static const bool v3 = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr && std::atoi(v) != 0; }();
+    // the RDNA read (rdna_gr.cu) also sums in its own order (measured: not bit-equal to the single-token kernel); `lo`
+    // is still written
+    const bool rdna = rdna_gr_enabled();
     auto close = [](const std::vector<float>& x, const std::vector<float>& y) {
         double worst = 0.0, mag = 1e-30;
         for (size_t i = 0; i < x.size(); ++i) {
-            worst = std::max(worst, (double) std::fabs(x[i] - y[i]));
+            const double e = std::fabs((double) x[i] - (double) y[i]);
+            if (std::isnan(e) || e > worst) worst = e;   // a NaN (an unwritten element) stays the worst, and fails below
             mag = std::max(mag, (double) std::fabs(y[i]));
         }
         if (worst > 2e-6 * mag)
@@ -353,6 +369,9 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     auto same = [&](const Snapshot& a, const Snapshot& b) {
         if (v3)   // `lo` is the default kernels' workspace between down and up; the split read keeps it in shared memory
             return close(a.r_out, b.r_out) && close(a.rs, b.rs) && close(a.inject, b.inject) && close(a.mixed, b.mixed);
+        if (rdna)
+            return close(a.r_out, b.r_out) && close(a.lo, b.lo) && close(a.rs, b.rs) && close(a.inject, b.inject) &&
+                   close(a.mixed, b.mixed);
         return std::memcmp(a.r_out.data(), b.r_out.data(), a.r_out.size() * sizeof(float)) == 0 &&
                std::memcmp(a.lo.data(), b.lo.data(), a.lo.size() * sizeof(float)) == 0 &&
                std::memcmp(a.rs.data(), b.rs.data(), a.rs.size() * sizeof(float)) == 0 &&
@@ -362,16 +381,148 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
 
     cudaStream_t stream = nullptr;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "multi stream");
+    // every output to NaN (0xFF bytes) before a checked launch: an element the read leaves unwritten then fails the
+    // compare instead of passing on an earlier run's value
+    auto poison = [&]() {
+        check(cudaMemsetAsync(d_r_out, 0xFF, (size_t) T * D * sizeof(float), stream), "poison R_out");
+        check(cudaMemsetAsync(d_lo, 0xFF, (size_t) T * LR * sizeof(float), stream), "poison lo");
+        check(cudaMemsetAsync(d_rs, 0xFF, (size_t) T * HC * sizeof(float), stream), "poison rs");
+        check(cudaMemsetAsync(d_inj_out, 0xFF, (size_t) T * HC * sizeof(float), stream), "poison inject");
+        check(cudaMemsetAsync(d_mixed, 0xFF, (size_t) T * N * sizeof(float), stream), "poison mixed");
+    };
+    // after a poisoned launch of `tt` tokens: every output is written (finite) for those tokens and still NaN past them.
+    // `lo` is skipped for the split read (STRATA_GR_V3), which keeps it in shared memory.
+    auto written = [&](const Snapshot& s, int tt, const char* what) {
+        auto rows = [&](const std::vector<float>& v, int w, const char* name) {
+            for (size_t i = 0; i < v.size(); ++i) {
+                const bool in = (int) (i / (size_t) w) < tt;
+                if (in ? !std::isfinite(v[i]) : !std::isnan(v[i])) {
+                    std::printf("  fused GR %s, %d tokens: %s of token %d, element %zu, %s\n", what, tt, name,
+                                (int) (i / (size_t) w), i % (size_t) w, in ? "not written" : "written past the last token");
+                    return false;
+                }
+            }
+            return true;
+        };
+        return rows(s.r_out, D, "R_out") && (v3 || rows(s.lo, LR, "lo")) && rows(s.rs, HC, "rs") &&
+               rows(s.inject, HC, "inject") && rows(s.mixed, N, "mixed");
+    };
+    // the residual the fused read sees for token t: it applies the previous block's write first (apply = true)
+    auto applied = [&](int t) {
+        std::vector<float> rr((size_t) D);
+        for (int c = 0; c < HC; ++c) {
+            const float gw = 2.0f / (1.0f + std::exp(-inj[(size_t) t * HC + c] / (float) HC));
+            for (int d = 0; d < N; ++d)
+                rr[(size_t) c * N + d] = r[(size_t) t * D + (size_t) c * N + d] + bo[(size_t) t * N + d] * gw;
+        }
+        return rr;
+    };
     // the uploads above (and the caller's weights) run on the legacy stream, which the non-blocking `stream` does not wait for
     check(cudaDeviceSynchronize(), "multi setup");
-    // Max T forces the HIP kernel's full dynamic-LDS request: 8 * 1280 * sizeof(float) = 40 KiB.
+    // Max T forces the HIP kernel's full dynamic-LDS request: 8 * (n_embd / 2) * sizeof(float), 40 KiB for Flash-Next.
+    poison();
     fused_gr_read_multi(args.data(), T, d_xn, stream);
     check(cudaStreamSynchronize(stream), "multi max-T sync");
     const Snapshot multi = snapshot();
+    int bad = 0;
+    if (!written(multi, T, "multi max-T")) ++bad;
+    // every token against `reference` on the host: the single-token call below can share a wrong shape with the
+    // multi-token read, the host cannot
+    for (int t = 0; t < T; ++t) {
+        const std::vector<float> rr = applied(t);
+        std::vector<float> want_mixed, want_inject;
+        Opts fp32;
+        fp32.round_activation = false;
+        reference(rr, norm, down, up, inject, eps, N, HC, LR, fp32, want_mixed, want_inject);
+        const std::vector<float> got_mixed(multi.mixed.begin() + (std::ptrdiff_t) t * N, multi.mixed.begin() + (std::ptrdiff_t) (t + 1) * N);
+        const std::vector<float> got_inject(multi.inject.begin() + (std::ptrdiff_t) t * HC, multi.inject.begin() + (std::ptrdiff_t) (t + 1) * HC);
+        const std::vector<float> got_r(multi.r_out.begin() + (std::ptrdiff_t) t * D, multi.r_out.begin() + (std::ptrdiff_t) (t + 1) * D);
+        const double em = rel_diff(want_mixed, got_mixed), ei = rel_diff(want_inject, got_inject), er = rel_diff(rr, got_r);
+        if (!(em <= 1e-4 && ei <= 1e-4 && er <= 1e-6)) {
+            std::printf("  fused GR multi token %d of %d differs from the host reference at %d/%d/%d"
+                        " (mixed %.3e, inject %.3e, R_out %.3e)\n", t, T, N, HC, LR, em, ei, er);
+            ++bad;
+        }
+    }
+    // int8 rows (STRATA_HC_REQ8: w_down / w_up hold int8 codes, s_down / s_up one FP32 scale per 32 columns; the inject
+    // rows stay BF16) against the host reference on the dequantised rows, at every T. The RDNA read quantises its
+    // activations to int8 as well (rdna_gr.cu down_a8_body, up_body<A8>), hence, with it on, the looser bound on mixed,
+    // in total and per element; a wrong stride is off by O(1). The injection is not quantised and keeps the BF16 bound.
+    {
+        auto q8rows = [](const std::vector<float>& w, std::vector<int8_t>& q, std::vector<float>& sc, std::vector<float>& deq) {
+            q.resize(w.size()); sc.resize(w.size() / 32); deq.resize(w.size());
+            for (size_t g = 0; g < w.size() / 32; ++g) {
+                float amax = 0.0f;
+                for (size_t j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(w[g * 32 + j]));
+                const float d = amax / 127.0f;
+                sc[g] = d;
+                for (size_t j = 0; j < 32; ++j) {
+                    const int v = d > 0.0f ? (int) std::lrint(w[g * 32 + j] / d) : 0;
+                    q[g * 32 + j] = (int8_t) v;
+                    deq[g * 32 + j] = (float) v * d;
+                }
+            }
+        };
+        std::vector<int8_t> qd, qu;
+        std::vector<float> sd, su, dd, du;
+        q8rows(down, qd, sd, dd);   // [LR][D]: 32-column groups along D
+        q8rows(up, qu, su, du);     // [D][LR]: 32-column groups along LR
+        int8_t *d_qd = nullptr, *d_qu = nullptr;
+        float *d_sd = nullptr, *d_su = nullptr;
+        check(cudaMalloc(&d_qd, qd.size()), "int8 down");
+        check(cudaMalloc(&d_qu, qu.size()), "int8 up");
+        check(cudaMalloc(&d_sd, sd.size() * sizeof(float)), "int8 down scales");
+        check(cudaMalloc(&d_su, su.size() * sizeof(float)), "int8 up scales");
+        check(cudaMemcpy(d_qd, qd.data(), qd.size(), cudaMemcpyHostToDevice), "int8 copy down");
+        check(cudaMemcpy(d_qu, qu.data(), qu.size(), cudaMemcpyHostToDevice), "int8 copy up");
+        check(cudaMemcpy(d_sd, sd.data(), sd.size() * sizeof(float), cudaMemcpyHostToDevice), "int8 copy down scales");
+        check(cudaMemcpy(d_su, su.data(), su.size() * sizeof(float), cudaMemcpyHostToDevice), "int8 copy up scales");
+        std::vector<FusedGrArgs> a8 = args;
+        for (auto& a : a8) {
+            a.w_down = reinterpret_cast<const uint16_t*>(d_qd);
+            a.w_up = reinterpret_cast<const uint16_t*>(d_qu);
+            a.s_down = d_sd;
+            a.s_up = d_su;
+        }
+        double worst_m = 0.0, worst_i = 0.0, worst_e = 0.0;
+        auto worse = [](double& w, double e) { if (std::isnan(e) || e > w) w = e; };   // a NaN, once seen, stays the worst
+        for (int tt = 1; tt <= T; ++tt) {
+            poison();
+            fused_gr_read_multi(a8.data(), tt, d_xn, stream);
+            check(cudaStreamSynchronize(stream), "int8 multi sync");
+            const Snapshot got = snapshot();
+            if (!written(got, tt, "int8 multi")) ++bad;
+            for (int t = 0; t < tt; ++t) {
+                const std::vector<float> rr = applied(t);
+                std::vector<float> want_mixed, want_inject;
+                Opts fp32;
+                fp32.round_activation = false;
+                reference(rr, norm, dd, du, inject, eps, N, HC, LR, fp32, want_mixed, want_inject);
+                const std::vector<float> gm(got.mixed.begin() + (std::ptrdiff_t) t * N, got.mixed.begin() + (std::ptrdiff_t) (t + 1) * N);
+                const std::vector<float> gi(got.inject.begin() + (std::ptrdiff_t) t * HC, got.inject.begin() + (std::ptrdiff_t) (t + 1) * HC);
+                worse(worst_m, rel_diff(want_mixed, gm));
+                worse(worst_i, rel_diff(want_inject, gi));
+                double emax = 0.0, rmax = 1e-30;   // the worst element against the largest |reference|
+                for (int d = 0; d < N; ++d) {
+                    worse(emax, std::fabs((double) gm[d] - (double) want_mixed[d]));
+                    rmax = std::max(rmax, (double) std::fabs(want_mixed[d]));
+                }
+                worse(worst_e, emax / rmax);
+            }
+        }
+        const double lim_m = rdna ? 2e-2 : 1e-4, lim_e = rdna ? 5e-2 : 1e-4;   // the default read keeps FP32 activations
+        const bool ok8 = worst_m <= lim_m && worst_e <= lim_e && worst_i <= 1e-4;
+        std::printf("  fused GR int8 rows (STRATA_HC_REQ8) T 1..%d vs the host reference at %d/%d/%d%s: %s"
+                    " (mixed %.3e, worst element %.3e, inject %.3e)\n", T, N, HC, LR, rdna ? ", RDNA read" : "",
+                    ok8 ? "pass" : "*** FAIL ***", worst_m, worst_e, worst_i);
+        if (!ok8) ++bad;
+        cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_sd); cudaFree(d_su);
+    }
+    poison();
     for (int t = 0; t < T; ++t) fused_gr_read(args[t], stream);
     check(cudaStreamSynchronize(stream), "single reference sync");
     const Snapshot single = snapshot();
-    int bad = 0;
+    if (!written(single, T, "single-token")) ++bad;
     if (!same(multi, single)) {
         std::printf("  fused GR multi max-T differs from single-token calls\n");
         ++bad;
@@ -383,9 +534,11 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     fused_gr_read_multi(args.data(), T, d_xn, stream);
     check(cudaStreamEndCapture(stream, &graph), "multi graph end");
     check(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0), "multi graph instantiate");
+    poison();
     check(cudaGraphLaunch(graph_exec, stream), "multi graph initial replay");
     check(cudaStreamSynchronize(stream), "multi graph initial sync");
     const Snapshot captured = snapshot();
+    if (!written(captured, T, "graph replay")) ++bad;
     if (!same(multi, captured)) {
         std::printf("  fused GR multi captured graph differs from direct max-T call\n");
         ++bad;
@@ -398,16 +551,21 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
     check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "multi replay R");
     check(cudaMemcpyAsync(d_bo, bo.data(), bo.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "multi replay bo");
     check(cudaMemcpyAsync(d_inj, inj.data(), inj.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "multi replay inj");
+    poison();
     check(cudaGraphLaunch(graph_exec, stream), "multi graph changed replay");
     check(cudaStreamSynchronize(stream), "multi graph changed sync");
     const Snapshot replay = snapshot();
+    if (!written(replay, T, "changed graph replay")) ++bad;
     if (std::memcmp(multi.mixed.data(), replay.mixed.data(), multi.mixed.size() * sizeof(float)) == 0) {
         std::printf("  fused GR graph replay ignored changed inputs\n");
         ++bad;
     }
+    poison();
     for (int t = 0; t < T; ++t) fused_gr_read(args[t], stream);
     check(cudaStreamSynchronize(stream), "changed single reference sync");
-    if (!same(replay, snapshot())) {
+    const Snapshot changed_single = snapshot();
+    if (!written(changed_single, T, "changed single-token")) ++bad;
+    if (!same(replay, changed_single)) {
         std::printf("  fused GR changed graph replay differs from single-token calls\n");
         ++bad;
     }
@@ -1017,10 +1175,11 @@ int main(int argc, char** argv) {
                 streams_ok ? "yes" : "*** NO ***", worst_stream);
     if (!streams_ok) ++bad;
 
-    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
-    // Workspace sizing and every full weight row must agree with the model geometry.
+    // ---- THE REAL DIMENSIONS: the shape the kernels are compiled for (2560/4/320 for Flash-Next). Exercise all
+    // activation/projection variants there. Workspace sizing and every full weight row must agree with the model geometry.
     {
-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
+        const long long rn = strata::core::kCompiledGeometry.n_embd, rhc = strata::core::kCompiledGeometry.hc;
+        const long long rlr = strata::core::kCompiledGeometry.hc_lr, rdim = rhc * rn;
         std::mt19937 rrng(99);
         std::normal_distribution<float> rg(0.0f, 1.0f);
         auto rbf16 = [&](size_t n, float sigma) {
@@ -1076,11 +1235,11 @@ int main(int argc, char** argv) {
             reference(rR, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
             const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
             const bool ok = rm <= 1e-4 && ri <= 1e-4;
-            std::printf("\n  real dims 2560/4/320 %s %s (mixed %.3e, inject %.3e)\n",
+            std::printf("\n  real dims %lld/%lld/%lld %s %s (mixed %.3e, inject %.3e)\n", rn, rhc, rlr,
                         activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
             if (!ok) ++bad;
         }
-        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps);
+        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps, rnorm, rdown, rup, rinj);
         select_activation_mode(0);
         cudaFree(rws_raw);
         cudaFree(dR); cudaFree(dN); cudaFree(dD); cudaFree(dU); cudaFree(dJ); cudaFree(dM); cudaFree(dI);
