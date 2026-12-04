@@ -4739,6 +4739,10 @@ namespace {
 // (the way the decode loop runs it), each against the plain read on the same inputs. Returns 2 = passed, 1 = could not run
 // (the read stays on, as before), 0 = disagrees (the caller marks the card: the default read runs).
 int rdna_gr_check(int dev, std::string* why) {
+    if (const char* v = std::getenv("STRATA_GR_RDNA_TEST_FAIL"); v != nullptr && v[0] == '1') {
+        *why = "STRATA_GR_RDNA_TEST_FAIL=1";   // exercise the fallback path on a healthy card, on purpose
+        return 0;
+    }
     constexpr int TM = 4;
     std::mt19937 rng(20261204u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
