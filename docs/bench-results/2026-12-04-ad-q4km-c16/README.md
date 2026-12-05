@@ -67,3 +67,16 @@ arm remains the short-decode winner (449.1) but loses long-context wall.
 Prefill 4096 improved long-context TTFT and per-stream decode over the MTP4g
 default but did not recover the old config's wall/prefill, so it is not the
 all-round choice. The plain AD 2x8 arm is the one selected for serving.
+
+## 8 readers + 8 writers (45K readers, 1K/600-token writers)
+
+| Config | Writer tok/s | Reader prefill tok/s | Reader decode tok/s |
+|---|---:|---:|---:|
+| Old UD reference (docs) | 35.1-35.9 | 5.2-6.1K | - |
+| AD plain 2x8 (public) | 41.5 | 4,570 | 24.5-100.6 |
+| AD + UD IQ4_NL PLE | 39.8 | 4,655 | 25.0-95.0 |
+
+Writers improved over the old UD reference, but reader prefill did not reach
+5K. Swapping the AD Q5_0 PLE for the UD IQ4_NL PLE did not fix it, so the
+remaining long-reader gap is not a simple PLE-table swap. AD plain 2x8 remains
+the selected all-round config.
