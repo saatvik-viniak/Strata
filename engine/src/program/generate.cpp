@@ -15361,24 +15361,36 @@ int main(int argc, char** argv) {
             }
             return true;
         };
+        int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
         // STRATA_SPLIT_MTP_BATCH=1 (default off): the layer split's drafter is on the last stage, so E-9 (Prefill::draft_kv)
-        // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  The drafts' K/V
-        // come from Q8_1 x Q8_0 MMQ rather than mmvq: drafts may differ, the target's tokens never.
-        static const bool split_mtp_batch = strata::program::draft_kv::split_env_on(std::getenv("STRATA_SPLIT_MTP_BATCH"));
+        // runs there, on the Prefill that ran the chunk, instead of the drafter's own per-8-row pass.  =2: solo GEN only
+        // (stays compatible with STRATA_PIPED_CONCURRENT=1 for batch reads).
+        // STRATA_BGEN_SKIP_MTP=1: batch admissions without --batch-mtp never use the solo MTP drafter, so skip mtp.prefill()
+        // during BGEN prefill chunks (saves ~56 ms/2048-tok chunk on Volta while keeping solo GEN MTP and concurrent reads).
+        static const int split_mtp_batch_mode = [] {
+            const char* v = std::getenv("STRATA_SPLIT_MTP_BATCH");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        static const bool bgen_skip_mtp = [] {
+            const char* v = std::getenv("STRATA_BGEN_SKIP_MTP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+            const bool chunk_mtp = use_mtp && !(bgen_skip_mtp && admit_slot >= 0 && !batch_mtp);
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
-            if (use_mtp && mtp.cell_floor_enabled() && sp.kva_floor() > mtp.cell_floor()) mtp.set_cell_floor(sp.kva_floor());
+            if (chunk_mtp && mtp.cell_floor_enabled() && sp.kva_floor() > mtp.cell_floor()) mtp.set_cell_floor(sp.kva_floor());
             // A client cancel ends the read at the next chunk (the engine half of #962/#3675): on Metal the prompt
             // read runs through prompt_run's chunk loop, which only aborts when this returns false, and the decode
             // loop's own stop check is the first to see it otherwise - after the whole prompt has been read.
             if (g_prompt_stop_req.load()) { e = "cancelled"; return false; }
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-            // E-9: batched through the prompt path when it can (a layer split: only with STRATA_SPLIT_MTP_BATCH=1)
+            // E-9: batched through the prompt path when it can (a layer split: STRATA_SPLIT_MTP_BATCH=1, or =2 for solo GEN)
             bool batched = false;
+            const bool want_split_batch = (split_mtp_batch_mode == 1) || (split_mtp_batch_mode == 2 && admit_slot < 0);
             const strata::program::draft_kv::Plan dkv = strata::program::draft_kv::plan(
-                use_mtp, multi_gpu, split_mtp_batch && !mtp_first, strata::core::native_embed() != nullptr);
+                chunk_mtp, multi_gpu, want_split_batch && !mtp_first, strata::core::native_embed() != nullptr);
             if (dkv.try_batched || dkv.why != nullptr) {
                 strata::prefill::Prefill& dsp = multi_gpu ? stages.back()->sp : sp;   // the drafter's stage
                 const char* why = dkv.why;
@@ -15396,7 +15408,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (!e.empty() || (use_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            if (!e.empty() || (chunk_mtp && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
 #if defined(STRATA_HAVE_DFLASH2)
             if (use_df2) {
                 std::vector<int32_t> tk((size_t) T);
@@ -16649,6 +16661,11 @@ int main(int argc, char** argv) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
                 if (l == "STOP") { st->stop_req.store(true); g_prompt_stop_req.store(true); continue; }
                 std::lock_guard<std::mutex> lk(st->mu);
+                // PR #8275: a STOP read before this request's line is stale; one read after it is for it.
+                if (l.rfind("GEN ", 0) == 0 || l.rfind("GENI ", 0) == 0) {
+                    st->stop_req.store(false);
+                    g_prompt_stop_req.store(false);
+                }
                 st->lines.push_back(std::move(l));
                 st->cv.notify_one();
             }
@@ -17489,7 +17506,7 @@ int main(int argc, char** argv) {
                         (long long) sample->elapsed_ms);
             std::fflush(stdout);
         };
-        int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
+        // (admit_slot declared above sp.on_chunk)
         long long admit_max_new = 0;
         // BCO <slot> <ids> (research, PAR-H; STRATA_COALESCE_PREFILL on the server): prompts of waiting requests, read in
         // the SAME layer-major pass as the next BGEN's prompt into the named idle slots' sessions (the experts a layer
@@ -19212,8 +19229,17 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            stop_req.store(false);   // a STOP that arrived between requests is stale
-            g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+            // PR #8275: a STOP that arrived between requests is stale; keep one that followed a queued GEN / GENI.
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                bool gen_waits = false;
+                for (const std::string& q : in_lines)
+                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
+                    stop_req.store(false);
+                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+                }
+            }
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
             // UTF-8).  The file holds what a parked conversation holds (conversation_file.hpp).  Answers: SAVED /
@@ -21828,7 +21854,7 @@ int main(int argc, char** argv) {
                     };
                     strata::program::ConcurrentReadSetup s;
                     s.prefill_help = env_on("STRATA_PREFILL_HELP");
-                    s.split_mtp_batch = env_on("STRATA_SPLIT_MTP_BATCH");
+                    s.split_mtp_batch = [] { const char* x = std::getenv("STRATA_SPLIT_MTP_BATCH"); return x != nullptr && std::atoi(x) == 1; }();
                     s.fs_slots = env_on("STRATA_FS_SLOTS");
                     s.pcie_dma = o.pcie_mode == "dma";
                     // (--remote-expert-opt works only through a helper cache, so without one it does not count)
