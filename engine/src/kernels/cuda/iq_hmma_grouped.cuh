@@ -15,10 +15,14 @@ constexpr int BN = 128, KS = 64, MCAP = 192, NPW = 4;     // weight rows per blo
 constexpr int NT = 256 + 32 * NPW, PT = 32 * NPW;         // threads per block, producer threads
 constexpr int AP = 72, WP = 72;                           // smem leading dims (halves): 64 + 8 pad
 constexpr int SMEM_STAGES = 2 * (MCAP * AP + BN * WP) * 2;   // two stages of (192 x 72 + 128 x 72) halves
-constexpr int H_IQ3_XXS = 18, H_IQ3_S = 21, H_IQ4_XS = 23;   // ggml type ids
+constexpr int H_Q4_K = 12, H_Q5_K = 13, H_IQ3_XXS = 18, H_IQ3_S = 21, H_IQ4_XS = 23;   // ggml type ids
 
-__host__ __device__ constexpr bool covers(int t) { return t == H_IQ3_XXS || t == H_IQ3_S || t == H_IQ4_XS; }
-__host__ __device__ constexpr int block_bytes(int t) { return t == H_IQ3_XXS ? 98 : t == H_IQ3_S ? 110 : 136; }
+__host__ __device__ constexpr bool covers(int t) {
+    return t == H_Q4_K || t == H_Q5_K || t == H_IQ3_XXS || t == H_IQ3_S || t == H_IQ4_XS;
+}
+__host__ __device__ constexpr int block_bytes(int t) {
+    return t == H_Q4_K ? 144 : t == H_Q5_K ? 176 : t == H_IQ3_XXS ? 98 : t == H_IQ3_S ? 110 : 136;
+}
 __host__ __device__ constexpr int grid_words(int t) { return t == H_IQ3_XXS ? 256 : t == H_IQ3_S ? 512 : 0; }
 static_assert(grid_words(H_IQ3_S) * 4 + SMEM_STAGES <= 96 * 1024, "codebook + both stages fit the 96 KB Volta opt-in");
 
@@ -39,8 +43,34 @@ __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, ui
 }
 
 // Raw bytes of sub-block `ib` (0..7) of the 256-value super-block at `bp`.
-template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[6]) {
-    if constexpr (T == H_IQ3_XXS) {
+template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, int ib, uint32_t (&w)[10]) {
+    if constexpr (T == H_Q4_K) {
+        const block_q4_K* blk = reinterpret_cast<const block_q4_K*>(bp);
+        const int il = ib >> 1, hi = ib & 1;
+        uint8_t sc, mn;
+        get_scale_min_k4(ib, blk->scales, sc, mn);
+        w[0] = ld32(bp);
+        w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t raw = ld32(blk->qs + 32 * il + 4 * i);
+            w[2 + i] = hi ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
+        }
+    } else if constexpr (T == H_Q5_K) {
+        const block_q5_K* blk = reinterpret_cast<const block_q5_K*>(bp);
+        const int il = ib >> 1, hi = ib & 1;
+        uint8_t sc, mn;
+        get_scale_min_k4(ib, blk->scales, sc, mn);
+        w[0] = ld32(bp);
+        w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint32_t ql = ld32(blk->qs + 32 * il + 4 * i);
+            const uint32_t qh = ld32(blk->qh + 4 * i);
+            const uint32_t lo4 = hi ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+            w[2 + i] = lo4 | (((qh >> ib) & 0x01010101u) << 4);
+        }
+    } else if constexpr (T == H_IQ3_XXS) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 66 + 4 * ib); w[3] = ld16(bp);
     } else if constexpr (T == H_IQ3_S) {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld32(bp + 74 + 4 * ib);
@@ -52,10 +82,16 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
         w[1] = ld32(bp + 8 + 16 * ib); w[2] = ld32(bp + 12 + 16 * ib); w[3] = ld32(bp + 16 + 16 * ib); w[4] = ld32(bp + 20 + 16 * ib);
     }
 }
-// The sub-block as 32 int8 codes (q[0..7], natural order, 4 per word) and its scale: w = s * code.
+// The sub-block as 32 int8 codes (q[0..7], natural order, 4 per word), scale s, and min offset m: w = s * code - m.
 template <int T>
-__device__ __forceinline__ void convert(const uint32_t (&w)[6], const uint32_t* grid, uint32_t (&q)[8], float& s) {
-    if constexpr (T == H_IQ3_XXS) {
+__device__ __forceinline__ void convert(const uint32_t (&w)[10], const uint32_t* grid, uint32_t (&q)[8], float& s, float& m) {
+    m = 0.0f;
+    if constexpr (T == H_Q4_K || T == H_Q5_K) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) q[i] = w[2 + i];
+        s = half_at(w[0]) * (float) (w[1] & 255u);
+        m = half_at(w[0] >> 16) * (float) ((w[1] >> 8) & 255u);
+    } else if constexpr (T == H_IQ3_XXS) {
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
             const uint32_t i0 = (w[l >> 1] >> (16 * (l & 1))) & 255, i1 = (w[l >> 1] >> (16 * (l & 1) + 8)) & 255;
@@ -101,6 +137,11 @@ __device__ __forceinline__ uint32_t cvt2x(uint32_t v, int sel, float sc) {
     const float2 f = __half22float2(__hsub2(h2_from_u32(__byte_perm(v, 0x64646464u, sel)), c1152));
     return u32_from_h2(__float22half2_rn(make_float2(f.x * sc, f.y * sc)));
 }
+__device__ __forceinline__ uint32_t cvt2x_aff(uint32_t v, int sel, float sc, float mn) {
+    const __half2 c1152 = h2_from_u32(0x64806480u);
+    const float2 f = __half22float2(__hsub2(h2_from_u32(__byte_perm(v, 0x64646464u, sel)), c1152));
+    return u32_from_h2(__float22half2_rn(make_float2(fmaf(f.x, sc, -mn), fmaf(f.y, sc, -mn))));
+}
 __device__ __forceinline__ void bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 __device__ __forceinline__ void bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 
@@ -137,7 +178,7 @@ hmma_grouped_kernel(const uint8_t* __restrict__ W, size_t expert_bytes, size_t r
         constexpr int WU = 256 / PT;                  // weight units (32 values) per producer thread: 2
         constexpr int AT = (MCAP * 4) / PT;           // activation tasks (16 halves) per producer thread: 6
         static_assert(WU * PT == 256 && AT * PT == MCAP * 4, "the producer tasks divide evenly");
-        uint32_t wr[WU][6];
+        uint32_t wr[WU][10];
         uint4 ar[AT][2];
         auto load = [&](int k0) {   // raw bytes into registers, one stage ahead
 #pragma unroll
@@ -162,14 +203,18 @@ hmma_grouped_kernel(const uint8_t* __restrict__ W, size_t expert_bytes, size_t r
             for (int u = 0; u < WU; ++u) {
                 const int unit = pt + u * PT, row = unit >> 1, dj = unit & 1;
                 uint32_t q[8];
-                float sc;
-                convert<T>(wr[u], grid, q, sc);
-                (void) 0;
+                float sc, mn;
+                convert<T>(wr[u], grid, q, sc, mn);
                 uint4* o = reinterpret_cast<uint4*>(w_s + (size_t) row * WP + dj * 32);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const uint32_t v0 = q[2 * i] ^ 0x80808080u, v1 = q[2 * i + 1] ^ 0x80808080u;
-                    o[i] = make_uint4(cvt2x(v0, 0x4140, sc), cvt2x(v0, 0x4342, sc), cvt2x(v1, 0x4140, sc), cvt2x(v1, 0x4342, sc));
+                    if constexpr (T == H_Q4_K || T == H_Q5_K)
+                        o[i] = make_uint4(cvt2x_aff(v0, 0x4140, sc, mn), cvt2x_aff(v0, 0x4342, sc, mn),
+                                          cvt2x_aff(v1, 0x4140, sc, mn), cvt2x_aff(v1, 0x4342, sc, mn));
+                    else
+                        o[i] = make_uint4(cvt2x(v0, 0x4140, sc), cvt2x(v0, 0x4342, sc),
+                                          cvt2x(v1, 0x4140, sc), cvt2x(v1, 0x4342, sc));
                 }
             }
 #pragma unroll
@@ -283,6 +328,8 @@ bool run(int ty, const void* W, size_t expert_bytes, size_t row_bytes, int n_out
     if ((long long) (max_rows + MCAP - 1) / MCAP > 65535 || n_experts > 65535) return true;
     *launched = true;
     switch (ty) {
+        case H_Q4_K: return launch<H_Q4_K>((const uint8_t*) W, expert_bytes, row_bytes, n_out, K, (const __half*) X, ldx, bounds, n_experts, max_rows, Y, ldy, s);
+        case H_Q5_K: return launch<H_Q5_K>((const uint8_t*) W, expert_bytes, row_bytes, n_out, K, (const __half*) X, ldx, bounds, n_experts, max_rows, Y, ldy, s);
         case H_IQ3_XXS: return launch<H_IQ3_XXS>((const uint8_t*) W, expert_bytes, row_bytes, n_out, K, (const __half*) X, ldx, bounds, n_experts, max_rows, Y, ldy, s);
         case H_IQ3_S: return launch<H_IQ3_S>((const uint8_t*) W, expert_bytes, row_bytes, n_out, K, (const __half*) X, ldx, bounds, n_experts, max_rows, Y, ldy, s);
         default: return launch<H_IQ4_XS>((const uint8_t*) W, expert_bytes, row_bytes, n_out, K, (const __half*) X, ldx, bounds, n_experts, max_rows, Y, ldy, s);

@@ -2015,8 +2015,8 @@ bool pf_wmma() {
     return on;
 #endif
 }
-// the down formats gemm_iq_f16_grouped's tiles read (K % 256 == 0 here): Q2_0 and IQ4_NL as before, plus IQ3_S, IQ4_XS and Q4_K (Qwen4 q4_lite)
-inline bool wmma_down_type(int dt) { return dt == 42 || dt == 20 || dt == 21 || dt == 23 || dt == 12; }
+// the down formats gemm_iq_f16_grouped's tiles read (K % 256 == 0 here): Q2_0 and IQ4_NL as before, plus IQ3_S, IQ4_XS, Q4_K, Q5_K and Q6_K (Qwen4 q4_lite AD-Q4_K_M)
+inline bool wmma_down_type(int dt) { return dt == 42 || dt == 20 || dt == 21 || dt == 23 || dt == 12 || dt == 13 || dt == 14; }
 // Tesla P100 (GP100, compute capability 6.0; the STRATA_EXPERIMENTAL_SM60 build): the prompt experts take the FP16 path
 // by default instead of MMQ, with the few-row experts (fewrows.hpp) on the quantized grouped kernels.  GP100 has no
 // __dp4a (MMQ runs on the bit-exact emulation in dp4a.hpp), and with the few-row route the FP16 path is at 0.95 / 0.91 /
