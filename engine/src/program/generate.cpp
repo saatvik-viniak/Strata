@@ -8268,6 +8268,16 @@ int main(int argc, char** argv) {
         pm_drafts = std::clamp(std::atoi(std::getenv("STRATA_PIPED_MTP")), 1,
                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
     }
+    // STRATA_PIPED_MTP_ADAPTIVE=1 (opt-in): when fewer than GS slots are active in a pipelined group, spend the
+    // group's unused kVerifyNarrowT row budget on deeper MTP draft chains (up to --spec - 1, e.g. 3 drafts/slot for
+    // 1-2 active slots in a 4-slot group, falling back smoothly to pm_drafts=1 when 3-4 slots are active).
+    const bool pm_adaptive = [&] {
+        const char* e = std::getenv("STRATA_PIPED_MTP_ADAPTIVE");
+        return piped_mtp && e != nullptr && e[0] != '\0' && e[0] != '0';
+    }();
+    const int pm_max_drafts = pm_adaptive
+        ? std::max(pm_drafts, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1))
+        : pm_drafts;
     // STRATA_PIPED_LOOKUP (opt-in, #5864, off until the two-card measurement: =1 with STRATA_PIPED_MTP and the prompt
     // lookup, --suffix-draft): a slot's window in
     // the pipelined groups may carry the lookup's drafts instead of the draft layer's - what followed an earlier
@@ -8759,7 +8769,7 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
+                d->set_max_drafts(piped_mtp ? pm_max_drafts : 1);   // the serial windows verify one proposal per slot
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -17421,6 +17431,7 @@ int main(int argc, char** argv) {
             bool draft_ready = false;
             std::array<float, strata::kernels::kVerifyNarrowT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
+            int draft_cap = 1;             ///< STRATA_PIPED_MTP_ADAPTIVE: n_out passed to the slot's last chain_launch
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
             // match of lk_m), and the drafts its window in flight carries (w_n of them; w_lk: the lookup's, else the
             // draft layer's)
@@ -18343,7 +18354,8 @@ int main(int argc, char** argv) {
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
-            while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
+            const int cap_d = pm_adaptive ? std::min(pm_max_drafts, std::max(1, sl.draft_cap)) : pm_drafts;
+            while (sl.n_drafts < cap_d && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
                 sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
                 ++sl.n_drafts;
             }
@@ -18365,7 +18377,7 @@ int main(int argc, char** argv) {
                                  "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
                          pmtp_rows_per_slot);
         }
-        strata::spec::DraftPolicy bpolicy(std::max(2, pmtp_rows_per_slot));
+        strata::spec::DraftPolicy bpolicy(std::max(2, pm_adaptive ? std::max(pmtp_rows_per_slot, 1 + pm_max_drafts) : pmtp_rows_per_slot));
         bpolicy.set_robust(true);   // (a round that waited for something else counts little, it does not price a size out)
         int64_t bt_lk_windows = 0, bt_lk_drafts = 0, bt_lk_ok = 0;
         // STRATA_SLOT_READ: prompt rows the slots read themselves, turns read, windows sent ahead through an idle group
@@ -18403,20 +18415,28 @@ int main(int argc, char** argv) {
             }
             const int dr = pmtp_poll_draft(b, false);
             if (dr < 0) return -1;
+            int dyn_slot_rows = pmtp_rows_per_slot;
+            if (pm_adaptive) {
+                const int gi = b / GS;
+                int grp_act = 0;
+                for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) ++grp_act;
+                if (grp_act > 0)
+                    dyn_slot_rows = std::min(1 + pm_max_drafts, std::max(pmtp_rows_per_slot, pmtp_group_cap / grp_act));
+            }
             const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                pmtp_rows_per_slot - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+                dyn_slot_rows - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                                     o.max_context - sl.p - 2)));
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
-                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(pmtp_rows_per_slot - 1, sl.lk_tok.data()) : 0;
+                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(dyn_slot_rows - 1, sl.lk_tok.data()) : 0;
                 sl.lk_m = slot_sfx[(size_t) b].last_match();
             }
             const int k = plk ? std::min(sl.lk_n, room) : 0;
             if (k > 0) {
                 // against the draft layer's window: the one in hand, or - its chain still running - the one it usually has
                 const strata::spec::DraftPolicy::Pick pk =
-                    bpolicy.choose(dr == 1 ? 1 + nd : std::min(1 + pm_drafts, 1 + room), k, sl.lk_m);
+                    bpolicy.choose(dr == 1 ? 1 + nd : std::min(1 + pm_max_drafts, 1 + room), k, sl.lk_m);
                 if (pk.lookup && pk.t >= 2) {
                     sl.w_lk = true;
                     sl.w_n = std::min(k, pk.t - 1);
@@ -18666,7 +18686,15 @@ int main(int argc, char** argv) {
                     nxt[blk.n - 1] = blk.nx;
                     toks = nxt;
                 }
-                const int n_out = sl.active && !sl.rd_on ? pm_drafts : 1;   // (proposals only for a window that drafts)
+                int dyn_d = pm_drafts;
+                if (pm_adaptive) {
+                    const int gi = blk.b / GS;
+                    int grp_act = 0;
+                    for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) ++grp_act;
+                    if (grp_act > 0) dyn_d = std::clamp(pmtp_group_cap / grp_act - 1, pm_drafts, pm_max_drafts);
+                }
+                const int n_out = sl.active && !sl.rd_on ? dyn_d : 1;   // (proposals only for a window that drafts)
+                sl.draft_cap = n_out;
                 if (cudaStreamWaitEvent(slot_mtp[(size_t) blk.b]->stream(), pm_copied[(size_t) blk.b], 0) != cudaSuccess ||
                     !slot_mtp[(size_t) blk.b]->chain_launch(blk.n, toks, G.pos[blk.f], blk.keep - 1, nullptr, 0,
                                                             n_out, 0, err)) {
@@ -18912,6 +18940,18 @@ int main(int argc, char** argv) {
                                 1 + bs[(size_t) last].w_rd + bs[(size_t) last].w_rd_x == pmtp_group_cap)
                                 wide_b = last;
                         }
+                        int rd_rows_total = 0, dec_slots_total = 0;
+                        if (pm_adaptive && ahead_b < 0) {
+                            for (int t = 0; t < GS; ++t) {
+                                const BSlot& s0 = bs[(size_t) (pick * GS + t)];
+                                if (!s0.active) continue;
+                                if (s0.rd_on) rd_rows_total += 1 + s0.w_rd + (pick * GS + t == wide_b ? s0.w_rd_x : 0);
+                                else ++dec_slots_total;
+                            }
+                        }
+                        const int dec_budget = (pm_adaptive && dec_slots_total > 0)
+                            ? std::max(1, (pmtp_group_cap - rd_rows_total) / dec_slots_total)
+                            : pmtp_rows_per_slot;
                         for (int t = 0; t < GS && ahead_b < 0; ++t) {
                             const int b = pick * GS + t;
                             const BSlot& sl = bs[(size_t) b];
@@ -18926,9 +18966,11 @@ int main(int argc, char** argv) {
                             G.pos[G.S] = sl.p;
                             ++G.S;
                             // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
+                            const int max_d_here = pm_adaptive ? std::min(pm_max_drafts, std::max(0, dec_budget - 1)) : pmtp_rows_per_slot - 1;
                             const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                                sl.w_n, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                          o.max_context - sl.p - 2)));
+                                std::min(sl.w_n, max_d_here),
+                                std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                                  o.max_context - sl.p - 2)));
                             for (int j = 0; j < nd; ++j) {
                                 G.rows[G.S] = b;
                                 G.tok[G.S] = sl.w_lk ? sl.lk_tok[(size_t) j] : sl.draft[(size_t) j];
@@ -24559,6 +24601,7 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                         sl.n_drafts = std::max(1, nd);
+                        sl.draft_cap = pm_adaptive ? pm_max_drafts : pm_drafts;
                         sl.draft_ready = true;
                     }
                     if (plk) {
