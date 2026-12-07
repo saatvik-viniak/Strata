@@ -22011,15 +22011,39 @@ int main(int argc, char** argv) {
                             st0[(size_t) k] = {stage_verifier(k).windows, stage_verifier(k).ms_host};
                         std::atomic<bool> done{false};
                         std::atomic<int> want_yield{-1};
+                        std::atomic<bool> conc_decoders_active{batch_on() || pipe_inflight()};
+                        static const int64_t conc_chunk = [] {
+                            const char* v = std::getenv("STRATA_CONC_CHUNK");
+                            return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+                        }();
+                        static const int conc_yield_ms = [] {
+                            const char* v = std::getenv("STRATA_CONC_YIELD_MS");
+                            return v != nullptr ? std::max(0, std::atoi(v)) : 0;
+                        }();
                         bool read_ok = true;
                         std::string read_err;
                         in_prompt_read = true;
-                        sp.stop_at_chunk = [&] { return want_yield.load(std::memory_order_acquire) >= 0; };
+                        sp.stop_at_chunk = [&] {
+                            if (want_yield.load(std::memory_order_acquire) >= 0) return true;
+                            if (conc_yield_ms > 0 && conc_decoders_active.load(std::memory_order_acquire)) {
+                                // Sleep in short 5ms slices so BYIELD / cancel / decoder completion wake promptly
+                                for (int waited = 0; waited < conc_yield_ms; waited += 5) {
+                                    if (want_yield.load(std::memory_order_acquire) >= 0 ||
+                                        !conc_decoders_active.load(std::memory_order_acquire) ||
+                                        g_prompt_stop_req.load(std::memory_order_acquire)) break;
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(5, conc_yield_ms - waited)));
+                                }
+                                if (want_yield.load(std::memory_order_acquire) >= 0) return true;
+                            }
+                            return false;
+                        };
                         share_gate();   // on this thread, before the reader starts
+                        const bool use_conc_chunk = conc_chunk > 0 && conc_chunk < C && conc_decoders_active.load(std::memory_order_acquire);
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
-                                if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                                if (use_conc_chunk) sp.force_chunk(conc_chunk, false, true);
+                                else if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
 #ifdef STRATA_WITH_LOOP
                                 if (req_la.loaded())
                                     sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
@@ -22051,6 +22075,7 @@ int main(int argc, char** argv) {
                         size_t seen = 0;   // in_lines' length after the last look: a line that comes wakes the wait
                         while (!done.load(std::memory_order_acquire)) {
                             const bool decoding = pump_ok && (batch_on() || pipe_inflight());
+                            conc_decoders_active.store(decoding, std::memory_order_release);
                             if (decoding) pump_ok = pump(true);
                             std::unique_lock<std::mutex> lk(in_mu);
                             if (!decoding)   // nothing to pump: until the read ends or a line comes (both notify)
