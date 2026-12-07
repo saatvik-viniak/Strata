@@ -261,10 +261,19 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         type_ = (int) tensor->type;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
-        if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix
-            strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
+        bool head_q8_inplace = false;
+        if (type_ == 8) {   // STRATA_Q8_SM60=1 (a no-op otherwise); pack in-place (+0 MiB VRAM) when STRATA_Q8_INPLACE=1
+            if (strata::kernels::native_q8_0_inplace_enabled() &&
+                strata::kernels::native_q8_0_sm60_pack_in_place(weights_, n_in_, n_out_, "output head")) {
+                head_q8_inplace = true;
+                std::fprintf(stderr, "strata q8 sm60: packed output head in-place (%d x %d, +0.0 MiB VRAM)\n",
+                             n_out_, n_in_);
+            } else {
+                strata::kernels::native_q8_0_sm60_pack(weights_, n_in_, n_out_, "output head");
+            }
+        }
         if (host_ == nullptr && (type_ == 8 || type_ == 14) && strata::kernels::vhead_bitplane_enabled() &&
-            !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
+            !head_q8_inplace && !(type_ == 14 && strata::kernels::native_q6_k_packed_enabled())) {
             size_t free_b = 0, total_b = 0;
             // Require >= 1.5 GiB VRAM headroom so small-VRAM cards keep their expert slots.
             if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b > (1536ull << 20)) {

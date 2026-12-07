@@ -187,7 +187,17 @@ bool launch_one(const int8_t* qs, const half* d, const Q81Block* x, float* y, in
     if (!configure_smem<NCOLS, TPR>(smem)) return false;
     constexpr int RPB = THREADS / TPR;
     const int groups = (n_out + RPB - 1) / RPB;
-    const int grid = (std::min)(groups, sm_count() * blocks_per_sm());
+    static const int env_bps = [] {
+        const char* e = std::getenv("STRATA_Q8_SM60_BPS");
+        return e ? std::atoi(e) : 0;
+    }();
+    // On Volta (80 SMs, 96 KB smem), 6 blocks/SM causes a 2-wave tail cliff at T=6..8
+    // (head 2048x248k T=8: 790 -> 620 us at bps=4; T=2..6: 547..572 us at bps=8; dense projections fastest at bps=4).
+    int bps = env_bps > 0 ? env_bps : blocks_per_sm();
+    if (env_bps <= 0 && bps == 6) {
+        bps = (n_out >= 65536 && NCOLS <= 6) ? 8 : 4;
+    }
+    const int grid = (std::min)(groups, sm_count() * bps);
     kernel<NCOLS, TPR><<<unsigned(grid), THREADS, smem, s>>>(qs, d, x, y, n_in, n_out);
     return true;
 }

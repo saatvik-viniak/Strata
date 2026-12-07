@@ -280,17 +280,22 @@ hmma_grouped_kernel(const uint8_t* __restrict__ W, size_t expert_bytes, size_t r
                         o[i] = make_uint4(cvt2_uaff(v0, 0x4140, hsc, hneg_mn), cvt2_uaff(v0, 0x4342, hsc, hneg_mn),
                                           cvt2_uaff(v1, 0x4140, hsc, hneg_mn), cvt2_uaff(v1, 0x4342, hsc, hneg_mn));
                     }
+                } else if constexpr (T == H_Q6_K) {
+                    const __half2 hsc = __float2half2_rn(sc);
+                    const __half2 hmn = __float2half2_rn(mn);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t v0 = q[2 * i] ^ 0x80808080u, v1 = q[2 * i + 1] ^ 0x80808080u;
+                        const __half2 hs16 = (i < 2) ? hsc : hmn;
+                        o[i] = make_uint4(cvt2(v0, 0x4140, hs16), cvt2(v0, 0x4342, hs16),
+                                          cvt2(v1, 0x4140, hs16), cvt2(v1, 0x4342, hs16));
+                    }
                 } else {
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const uint32_t v0 = q[2 * i] ^ 0x80808080u, v1 = q[2 * i + 1] ^ 0x80808080u;
-                        if constexpr (T == H_Q6_K) {
-                            const float s16 = (i < 2) ? sc : mn;
-                            o[i] = make_uint4(cvt2x(v0, 0x4140, s16), cvt2x(v0, 0x4342, s16),
-                                              cvt2x(v1, 0x4140, s16), cvt2x(v1, 0x4342, s16));
-                        } else
-                            o[i] = make_uint4(cvt2x(v0, 0x4140, sc), cvt2x(v0, 0x4342, sc),
-                                              cvt2x(v1, 0x4140, sc), cvt2x(v1, 0x4342, sc));
+                        o[i] = make_uint4(cvt2x(v0, 0x4140, sc), cvt2x(v0, 0x4342, sc),
+                                          cvt2x(v1, 0x4140, sc), cvt2x(v1, 0x4342, sc));
                     }
                 }
             }
