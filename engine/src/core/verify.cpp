@@ -5898,6 +5898,8 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                 if (!is_qsa_layer(g, l)) {
                     const WeightRef* wnm = need(v, "ssm_norm.weight", err);
                     if (!wnm) { ok = false; break; }
+                    GdnGroups gg;
+                    const bool try_grp = batch_conv_groups_on() && g_batch_gdn_groups;
                     for (int t = 0; t < S;) {
                         const int first = t;
                         while (t < S && rows[t] == rows[first]) ++t;
@@ -5907,28 +5909,69 @@ bool Verifier::capture_deferred(const int* rows, int S, int hbase, std::string& 
                         float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                         const int64_t row = gdn_index * R + hbase + first;
                         gdn_conv_commit(conv, dc_qkv_ + (size_t) row * C, (int) C, keep, cs_);
-                        // z only feeds the norm's output, which the commit discards (y_dummy_): the window scratch will do
-                        gdn_step_norm_multi(state, dc_h_ + (size_t) row * C, (int) C, dc_gate_ + (size_t) row * HV,
-                                            dc_beta_ + (size_t) row * HV, z_ + (size_t) first * ZV,
-                                            (const float*) wnm->data, EPS, y_dummy_ + (size_t) first * ZV,
-                                            (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
-                                            t - first > 1 ? t - first : 0);
+                        if (try_grp && gg.n < 8) {
+                            gg.state[gg.n] = state;
+                            gg.keep[gg.n] = keep;
+                            gg.first[gg.n] = first;
+                            gg.ntok[gg.n] = t - first;
+                            ++gg.n;
+                        } else {
+                            // z only feeds the norm's output, which the commit discards (y_dummy_): the window scratch will do
+                            gdn_step_norm_multi(state, dc_h_ + (size_t) row * C, (int) C, dc_gate_ + (size_t) row * HV,
+                                                dc_beta_ + (size_t) row * HV, z_ + (size_t) first * ZV,
+                                                (const float*) wnm->data, EPS, y_dummy_ + (size_t) first * ZV,
+                                                (int) g.ssm_k_heads, (int) HV, t - first, keep, cs_,
+                                                t - first > 1 ? t - first : 0);
+                        }
                     }
+                    if (gg.n > 0)
+                        gdn_step_norm_groups(gg, dc_h_ + (size_t) (gdn_index * R + hbase) * C, (int) C,
+                                             dc_gate_ + (size_t) (gdn_index * R + hbase) * HV,
+                                             dc_beta_ + (size_t) (gdn_index * R + hbase) * HV,
+                                             z_, (const float*) wnm->data, EPS, y_dummy_, (int) g.ssm_k_heads, (int) HV,
+                                             true, cs_);
                     ++gdn_index;
                 } else {
                     const WeightRef* wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wikn) { ok = false; break; }
+                    strata::kernels::QsaIndexerSlots sl;
+                    bool fits = batch_append_groups_on();
                     for (int t = 0; t < S;) {
                         const int first = t;
                         while (t < S && rows[t] == rows[first]) ++t;
                         const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
                         copy_from_mapped(st.idx_tail, tail_snap_b_ + ((size_t) rows[first] * nQ + qsa_index) * TS, TS, cs_);
-                        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                        for (int u = first; u < t; ++u)
-                            native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
-                                                      commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
-                                                      (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                                      rope_scaling(), cs_);
+                        if (fits) {
+                            if (sl.n == strata::kernels::QsaIndexerSlots::kMax || st.max_cells > INT32_MAX) {
+                                fits = false;
+                            } else {
+                                sl.raw[sl.n] = dc_idx_ + (size_t) (qsa_index * R + hbase + first) * ID;
+                                sl.pos[sl.n] = commitd_ + (size_t) rows[first] * CB + 2;
+                                sl.tail[sl.n] = st.idx_tail;
+                                sl.dead[sl.n] = st.idx_dead;
+                                sl.pooled[sl.n] = st.idx_pooled;
+                                sl.block_pos[sl.n] = st.idx_block_pos;
+                                sl.n_steps[sl.n] = t - first;
+                                sl.max_cells[sl.n] = (int) st.max_cells;
+                                ++sl.n;
+                            }
+                        }
+                    }
+                    const bool grouped = fits && sl.n > 0 &&
+                                         strata::kernels::native_qsa_indexer_append_slots(sl, 1, (const float*) wikn->data,
+                                                                                          EPS, s, rope_scaling(), cs_);
+                    if (!grouped) {
+                        for (int t = 0; t < S;) {
+                            const int first = t;
+                            while (t < S && rows[t] == rows[first]) ++t;
+                            const QsaState& st = slots_[(size_t) rows[first]]->qsa_states[qsa_index];
+                            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
+                            for (int u = first; u < t; ++u)
+                                native_qsa_indexer_append(dc_idx_ + (size_t) (qsa_index * R + hbase + u) * ID,
+                                                          commitd_ + (size_t) rows[first] * CB + 2 + (u - first), 0,
+                                                          (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                          rope_scaling(), cs_);
+                        }
                     }
                     ++qsa_index;
                 }

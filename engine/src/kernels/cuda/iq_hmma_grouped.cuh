@@ -47,11 +47,16 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
     if constexpr (T == H_Q4_K) {
         const block_q4_K* blk = reinterpret_cast<const block_q4_K*>(bp);
         const int il = ib >> 1, hi = ib & 1;
-        uint8_t sc, mn;
-        get_scale_min_k4(ib, blk->scales, sc, mn);
-        w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
         if (((uintptr_t) bp & 15u) == 0u) {
-            w[0] = *reinterpret_cast<const uint32_t*>(bp);
+            const uint4 hdr = *reinterpret_cast<const uint4*>(bp);
+            w[0] = hdr.x;
+            uint8_t sb[12];
+            *reinterpret_cast<uint32_t*>(sb + 0) = hdr.y;
+            *reinterpret_cast<uint32_t*>(sb + 4) = hdr.z;
+            *reinterpret_cast<uint32_t*>(sb + 8) = hdr.w;
+            uint8_t sc, mn;
+            get_scale_min_k4(ib, sb, sc, mn);
+            w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
             const uint4* qp = reinterpret_cast<const uint4*>(blk->qs + 32 * il);
             const uint4 q0 = qp[0], q1 = qp[1];
             const uint32_t raw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
@@ -59,6 +64,9 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
             for (int i = 0; i < 8; ++i)
                 w[2 + i] = hi ? ((raw[i] >> 4) & 0x0F0F0F0Fu) : (raw[i] & 0x0F0F0F0Fu);
         } else {
+            uint8_t sc, mn;
+            get_scale_min_k4(ib, blk->scales, sc, mn);
+            w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
             w[0] = ld32(bp);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -69,11 +77,16 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
     } else if constexpr (T == H_Q5_K) {
         const block_q5_K* blk = reinterpret_cast<const block_q5_K*>(bp);
         const int il = ib >> 1, hi = ib & 1;
-        uint8_t sc, mn;
-        get_scale_min_k4(ib, blk->scales, sc, mn);
-        w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
         if (((uintptr_t) bp & 15u) == 0u) {
-            w[0] = *reinterpret_cast<const uint32_t*>(bp);
+            const uint4 hdr = *reinterpret_cast<const uint4*>(bp);
+            w[0] = hdr.x;
+            uint8_t sb[12];
+            *reinterpret_cast<uint32_t*>(sb + 0) = hdr.y;
+            *reinterpret_cast<uint32_t*>(sb + 4) = hdr.z;
+            *reinterpret_cast<uint32_t*>(sb + 8) = hdr.w;
+            uint8_t sc, mn;
+            get_scale_min_k4(ib, sb, sc, mn);
+            w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
             const uint4* qlp = reinterpret_cast<const uint4*>(blk->qs + 32 * il);
             const uint4* qhp = reinterpret_cast<const uint4*>(blk->qh);
             const uint4 ql0 = qlp[0], ql1 = qlp[1], qh0 = qhp[0], qh1 = qhp[1];
@@ -85,6 +98,9 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
                 w[2 + i] = lo4 | (((qh[i] >> ib) & 0x01010101u) << 4);
             }
         } else {
+            uint8_t sc, mn;
+            get_scale_min_k4(ib, blk->scales, sc, mn);
+            w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
             w[0] = ld32(bp);
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -182,6 +198,10 @@ __device__ __forceinline__ uint32_t cvt2x(uint32_t v, int sel, float sc) {
     const float2 f = __half22float2(__hsub2(h2_from_u32(__byte_perm(v, 0x64646464u, sel)), c1152));
     return u32_from_h2(__float22half2_rn(make_float2(f.x * sc, f.y * sc)));
 }
+__device__ __forceinline__ uint32_t cvt2_uaff(uint32_t v, int sel, __half2 hsc, __half2 hneg_mn) {
+    const __half2 c1024 = h2_from_u32(0x64006400u);
+    return u32_from_h2(__hfma2(__hsub2(h2_from_u32(__byte_perm(v, 0x64646464u, sel)), c1024), hsc, hneg_mn));
+}
 __device__ __forceinline__ uint32_t cvt2x_aff(uint32_t v, int sel, float sc, float mn) {
     const __half2 c1152 = h2_from_u32(0x64806480u);
     const float2 f = __half22float2(__hsub2(h2_from_u32(__byte_perm(v, 0x64646464u, sel)), c1152));
@@ -251,19 +271,27 @@ hmma_grouped_kernel(const uint8_t* __restrict__ W, size_t expert_bytes, size_t r
                 float sc, mn;
                 convert<T>(wr[u], grid, q, sc, mn);
                 uint4* o = reinterpret_cast<uint4*>(w_s + (size_t) row * WP + dj * 32);
+                if constexpr (T == H_Q4_K || T == H_Q5_K) {
+                    const __half2 hsc = __float2half2_rn(sc);
+                    const __half2 hneg_mn = __float2half2_rn(-mn);
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const uint32_t v0 = q[2 * i] ^ 0x80808080u, v1 = q[2 * i + 1] ^ 0x80808080u;
-                    if constexpr (T == H_Q4_K || T == H_Q5_K)
-                        o[i] = make_uint4(cvt2x_aff(v0, 0x4140, sc, mn), cvt2x_aff(v0, 0x4342, sc, mn),
-                                          cvt2x_aff(v1, 0x4140, sc, mn), cvt2x_aff(v1, 0x4342, sc, mn));
-                    else if constexpr (T == H_Q6_K) {
-                        const float s16 = (i < 2) ? sc : mn;
-                        o[i] = make_uint4(cvt2x(v0, 0x4140, s16), cvt2x(v0, 0x4342, s16),
-                                          cvt2x(v1, 0x4140, s16), cvt2x(v1, 0x4342, s16));
-                    } else
-                        o[i] = make_uint4(cvt2x(v0, 0x4140, sc), cvt2x(v0, 0x4342, sc),
-                                          cvt2x(v1, 0x4140, sc), cvt2x(v1, 0x4342, sc));
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t v0 = q[2 * i], v1 = q[2 * i + 1];
+                        o[i] = make_uint4(cvt2_uaff(v0, 0x4140, hsc, hneg_mn), cvt2_uaff(v0, 0x4342, hsc, hneg_mn),
+                                          cvt2_uaff(v1, 0x4140, hsc, hneg_mn), cvt2_uaff(v1, 0x4342, hsc, hneg_mn));
+                    }
+                } else {
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const uint32_t v0 = q[2 * i] ^ 0x80808080u, v1 = q[2 * i + 1] ^ 0x80808080u;
+                        if constexpr (T == H_Q6_K) {
+                            const float s16 = (i < 2) ? sc : mn;
+                            o[i] = make_uint4(cvt2x(v0, 0x4140, s16), cvt2x(v0, 0x4342, s16),
+                                              cvt2x(v1, 0x4140, s16), cvt2x(v1, 0x4342, s16));
+                        } else
+                            o[i] = make_uint4(cvt2x(v0, 0x4140, sc), cvt2x(v0, 0x4342, sc),
+                                              cvt2x(v1, 0x4140, sc), cvt2x(v1, 0x4342, sc));
+                    }
                 }
             }
 #pragma unroll
