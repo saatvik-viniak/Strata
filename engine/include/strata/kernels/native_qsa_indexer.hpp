@@ -61,6 +61,21 @@ struct QsaIndexerLayers {
     float* pooled[kMax] = {};
     int32_t* block_pos[kMax] = {};
 };
+/// cuda (batch c4/c8): several slots' native_qsa_indexer_append_steps calls in one launch (bit-identical).
+struct QsaIndexerSlots {
+    static constexpr int kMax = 16;
+    const float* raw[kMax] = {};
+    const int32_t* pos[kMax] = {};
+    float* tail[kMax] = {};
+    float* dead[kMax] = {};
+    float* pooled[kMax] = {};
+    int32_t* block_pos[kMax] = {};
+    int n_steps[kMax] = {};
+    int max_cells[kMax] = {};
+    int n = 0;
+};
+bool native_qsa_indexer_append_slots(const QsaIndexerSlots& slots, int pos_stride, const float* gamma, float epsilon,
+                                     const QsaShapes& s, const RopeScaling& scaling, void* stream);
 void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_stride, const int32_t* relative_pos_device,
                                             int pos_stride, int n_steps, int32_t pos_base, float epsilon,
                                             const QsaIndexerLayers& layers, int n_layers, const QsaShapes& shapes,

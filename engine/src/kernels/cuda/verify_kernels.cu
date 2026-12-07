@@ -80,6 +80,16 @@ __global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
 }
 
+// cuda (batch c4/c8): grid (channel blocks, group, row) - every slot run's GDN conv in one launch (bit-identical)
+__global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups g, const float* __restrict__ qkv,
+                                                               const float* __restrict__ w, float* __restrict__ h,
+                                                               int C, int qk_heads, float eps, bool commit) {
+    const int gi = blockIdx.y, f = g.first[gi];
+    if ((int) blockIdx.z >= g.ntok[gi]) return;
+    gdn_conv_l2_body(blockIdx.x, blockIdx.z, g.hist[gi], qkv + (size_t) f * C, w, h + (size_t) f * C, C, qk_heads, eps, 0,
+                     commit);
+}
+
 __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int C,
                                        const int32_t* __restrict__ n_keep) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1222,6 +1232,23 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
         const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
     check("gdn_conv_l2_multi");
+}
+
+bool gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, bool commit, void* stream) {
+    if (groups.n < 1 || groups.n > GdnConvGroups::kMax || !qkv || !conv_w || !h || channels % S != 0) return false;
+    int max_t = 0;
+    for (int i = 0; i < groups.n; ++i) {
+        if (!groups.hist[i] || groups.ntok[i] < 1 || groups.ntok[i] > kVerifyMaxT || (commit && groups.ntok[i] != 1)) return false;
+        if (commit)
+            for (int j = 0; j < i; ++j)
+                if (groups.hist[j] == groups.hist[i]) return false;
+        max_t = std::max(max_t, groups.ntok[i]);
+    }
+    gdn_conv_l2_groups_kernel<<<dim3((unsigned) (channels / S), (unsigned) groups.n, (unsigned) max_t), S, 0,
+                                (cudaStream_t) stream>>>(groups, qkv, conv_w, h, channels, qk_heads, eps, commit);
+    check("gdn_conv_l2_groups");
+    return true;
 }
 
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,

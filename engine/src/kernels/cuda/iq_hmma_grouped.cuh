@@ -49,26 +49,50 @@ template <int T> __device__ __forceinline__ void load_unit(const uint8_t* bp, in
         const int il = ib >> 1, hi = ib & 1;
         uint8_t sc, mn;
         get_scale_min_k4(ib, blk->scales, sc, mn);
-        w[0] = ld32(bp);
         w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
+        if (((uintptr_t) bp & 15u) == 0u) {
+            w[0] = *reinterpret_cast<const uint32_t*>(bp);
+            const uint4* qp = reinterpret_cast<const uint4*>(blk->qs + 32 * il);
+            const uint4 q0 = qp[0], q1 = qp[1];
+            const uint32_t raw[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t raw = ld32(blk->qs + 32 * il + 4 * i);
-            w[2 + i] = hi ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
+            for (int i = 0; i < 8; ++i)
+                w[2 + i] = hi ? ((raw[i] >> 4) & 0x0F0F0F0Fu) : (raw[i] & 0x0F0F0F0Fu);
+        } else {
+            w[0] = ld32(bp);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t raw = ld32(blk->qs + 32 * il + 4 * i);
+                w[2 + i] = hi ? ((raw >> 4) & 0x0F0F0F0Fu) : (raw & 0x0F0F0F0Fu);
+            }
         }
     } else if constexpr (T == H_Q5_K) {
         const block_q5_K* blk = reinterpret_cast<const block_q5_K*>(bp);
         const int il = ib >> 1, hi = ib & 1;
         uint8_t sc, mn;
         get_scale_min_k4(ib, blk->scales, sc, mn);
-        w[0] = ld32(bp);
         w[1] = (uint32_t) sc | ((uint32_t) mn << 8);
+        if (((uintptr_t) bp & 15u) == 0u) {
+            w[0] = *reinterpret_cast<const uint32_t*>(bp);
+            const uint4* qlp = reinterpret_cast<const uint4*>(blk->qs + 32 * il);
+            const uint4* qhp = reinterpret_cast<const uint4*>(blk->qh);
+            const uint4 ql0 = qlp[0], ql1 = qlp[1], qh0 = qhp[0], qh1 = qhp[1];
+            const uint32_t ql[8] = {ql0.x, ql0.y, ql0.z, ql0.w, ql1.x, ql1.y, ql1.z, ql1.w};
+            const uint32_t qh[8] = {qh0.x, qh0.y, qh0.z, qh0.w, qh1.x, qh1.y, qh1.z, qh1.w};
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const uint32_t ql = ld32(blk->qs + 32 * il + 4 * i);
-            const uint32_t qh = ld32(blk->qh + 4 * i);
-            const uint32_t lo4 = hi ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
-            w[2 + i] = lo4 | (((qh >> ib) & 0x01010101u) << 4);
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t lo4 = hi ? ((ql[i] >> 4) & 0x0F0F0F0Fu) : (ql[i] & 0x0F0F0F0Fu);
+                w[2 + i] = lo4 | (((qh[i] >> ib) & 0x01010101u) << 4);
+            }
+        } else {
+            w[0] = ld32(bp);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t ql = ld32(blk->qs + 32 * il + 4 * i);
+                const uint32_t qh = ld32(blk->qh + 4 * i);
+                const uint32_t lo4 = hi ? ((ql >> 4) & 0x0F0F0F0Fu) : (ql & 0x0F0F0F0Fu);
+                w[2 + i] = lo4 | (((qh >> ib) & 0x01010101u) << 4);
+            }
         }
     } else if constexpr (T == H_Q6_K) {
         // block_q6_K: ql[128], qh[64], scales[16] (int8), d (half at +208).

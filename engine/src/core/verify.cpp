@@ -439,6 +439,18 @@ bool sh_stream_on() {
     return on;
 }
 
+// Opt-in (STRATA_BATCH_CONV_GROUPS=1): every slot run's GDN conv in one launch (gdn_conv_l2_groups, bit-identical)
+bool batch_conv_groups_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_BATCH_CONV_GROUPS"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
+    return on;
+}
+
+// Opt-in (STRATA_BATCH_APPEND_GROUPS=1): every slot run's QSA indexer + KV (int8/q4/k8v4) appends in one launch each (bit-identical)
+bool batch_append_groups_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_BATCH_APPEND_GROUPS"); return v != nullptr && v[0] != '\0' && v[0] != '0'; }();
+    return on;
+}
+
 // 0.2.2: the zero-doorbell window graph has one host wait, the PLE flag (layer 1's wait kernel spins until the host has read
 // the window's PLE rows).  Raised after the launch returns, it can deadlock HIP on the very first launch of a graph: the
 // stall report of a hung first window (gfx1151, 910-token prompt, about 1 run in 6) shows the host inside hipGraphLaunch
@@ -2253,7 +2265,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 stamp(l, 2, grp);
                 if (batch_rec_) {   // contiguous rows may be proposals for the same slot
-                    for (int t = tb; t < te;) {
+                    bool grouped = false;
+                    if (batch_conv_groups_on()) {
+                        strata::kernels::GdnConvGroups cg;
+                        bool fits = true;
+                        for (int t = tb; t < te && fits;) {
+                            const int first = t;
+                            while (t < te && brow_[t] == brow_[first]) ++t;
+                            if (cg.n == strata::kernels::GdnConvGroups::kMax) { fits = false; break; }
+                            SessionState& sx = slot_ss(first);
+                            cg.hist[cg.n] = sx.gdn_state + (size_t) (gi - sx.gdn_ord0) * gdn_floats +
+                                            (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+                            cg.first[cg.n] = first - tb;
+                            cg.ntok[cg.n] = t - first;
+                            ++cg.n;
+                        }
+                        grouped = fits && strata::kernels::gdn_conv_l2_groups(cg, qkv + (size_t) tb * C, (const float*) wc->data,
+                                                                               hb + (size_t) tb * C, (int) C, (int) (2 * HK), EPS,
+                                                                               keep_rows, cs);
+                    }
+                    for (int t = tb; t < te && !grouped;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         SessionState& sx = slot_ss(first);
@@ -2474,7 +2505,29 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                         n, 0, (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                                         rope_scaling(), ns);
                     } else {
-                        for (int t = tb; t < te;) {
+                        bool grouped = false;
+                        if (batch_rec_ && batch_append_groups_on()) {
+                            strata::kernels::QsaIndexerSlots sl;
+                            bool fits = true;
+                            for (int t = tb; t < te && fits;) {
+                                const int first = t;
+                                t = run_end(first, te, slot_runs && !g_no_batch_kv);
+                                const QsaState& sx = slot_ss(first).qsa_states[qi];
+                                if (sl.n == strata::kernels::QsaIndexerSlots::kMax || sx.max_cells > INT32_MAX) { fits = false; break; }
+                                sl.raw[sl.n] = idx_raw + first * ID;
+                                sl.pos[sl.n] = step_ + first * kStepCount + kStepPos;
+                                sl.tail[sl.n] = sx.idx_tail;
+                                sl.dead[sl.n] = sx.idx_dead;
+                                sl.pooled[sl.n] = sx.idx_pooled;
+                                sl.block_pos[sl.n] = sx.idx_block_pos;
+                                sl.n_steps[sl.n] = t - first;
+                                sl.max_cells[sl.n] = (int) sx.max_cells;
+                                ++sl.n;
+                            }
+                            grouped = fits && strata::kernels::native_qsa_indexer_append_slots(sl, kStepCount, (const float*) wikn->data,
+                                                                                                EPS, s, rope_scaling(), ns);
+                        }
+                        for (int t = tb; t < te && !grouped;) {
                             const int first = t;
                             t = run_end(first, te, slot_runs && !g_no_batch_kv);
                             const QsaState& sx = slot_ss(first).qsa_states[qi];
@@ -2751,8 +2804,62 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         for (int t = tb; t < te; ++t)
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_ + t * kStepCount,
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
-                } else
-                for (int t = tb; t < te;) {
+                } else {
+                bool kv_grouped = false;
+                if (batch_rec_ && batch_append_groups_on()) {
+                    const QsaState& st0 = slot_ss(tb).qsa_states[qi];
+                    if (st0.kv_hybrid) {
+                        strata::kernels::KvQ8Groups kg;
+                        strata::kernels::KvQ4Groups vg;
+                        bool fits = true;
+                        for (int t = tb; t < te && fits;) {
+                            const int first = t;
+                            const QsaState& st = slot_ss(first).qsa_states[qi];
+                            t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                            if (kg.n == strata::kernels::KvQ8Groups::kMax || !st.kv_hybrid) { fits = false; break; }
+                            const bool mirror = st.host.present();
+                            kg.k_q[kg.n] = st.k_q; kg.v_q[kg.n] = st.k_q;
+                            kg.k_scale[kg.n] = st.k_scale; kg.v_scale[kg.n] = st.k_scale;
+                            kg.table[kg.n] = st.page_table;
+                            kg.step[kg.n] = step_ + first * kStepCount;
+                            kg.kcur[kg.n] = kcur_ + first * NKV * HD; kg.vcur[kg.n] = kcur_ + first * NKV * HD;
+                            kg.host[kg.n] = mirror ? kv_hybrid_k_half(st.host) : KvHostPools{};
+                            kg.ntok[kg.n] = t - first;
+                            ++kg.n;
+                            vg.k_q4[vg.n] = st.v_q4; vg.v_q4[vg.n] = st.v_q4;
+                            vg.table[vg.n] = st.page_table;
+                            vg.step[vg.n] = step_ + first * kStepCount;
+                            vg.kcur[vg.n] = vcur_ + first * NKV * HD; vg.vcur[vg.n] = vcur_ + first * NKV * HD;
+                            vg.host[vg.n] = mirror ? kv_hybrid_v_half(st.host) : KvHostPools{};
+                            vg.ntok[vg.n] = t - first;
+                            ++vg.n;
+                        }
+                        if (fits) {
+                            const bool k_ok = strata::kernels::kv_append_q8_groups(kg, kStepCount, (int) (NKV * HD), s, cs, true);
+                            const bool v_ok = k_ok && strata::kernels::kv_append_q4_groups(vg, kStepCount, s, cs, true);
+                            kv_grouped = v_ok;
+                        }
+                    } else if (st0.kv_int8 && !st0.kv_q4) {
+                        strata::kernels::KvQ8Groups kg;
+                        bool fits = true;
+                        for (int t = tb; t < te && fits;) {
+                            const int first = t;
+                            const QsaState& st = slot_ss(first).qsa_states[qi];
+                            t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                            if (kg.n == strata::kernels::KvQ8Groups::kMax || !st.kv_int8 || st.kv_hybrid || st.kv_q4) { fits = false; break; }
+                            kg.k_q[kg.n] = st.k_q; kg.v_q[kg.n] = st.v_q;
+                            kg.k_scale[kg.n] = st.k_scale; kg.v_scale[kg.n] = st.v_scale;
+                            kg.table[kg.n] = st.page_table;
+                            kg.step[kg.n] = step_ + first * kStepCount;
+                            kg.kcur[kg.n] = kcur_ + first * NKV * HD; kg.vcur[kg.n] = vcur_ + first * NKV * HD;
+                            kg.host[kg.n] = st.host;
+                            kg.ntok[kg.n] = t - first;
+                            ++kg.n;
+                        }
+                        kv_grouped = fits && strata::kernels::kv_append_q8_groups(kg, kStepCount, (int) (NKV * HD), s, cs, false);
+                    }
+                }
+                for (int t = tb; t < te && !kv_grouped;) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
@@ -2785,6 +2892,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         else kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, step_t, kc, vc, s, cs, &st.host);
                     } else
                         kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kc, vc, s, cs, &st.host);
+                }
                 }
                 if (!sidem) idx_append(cs);
                 stamp(l, 9, grp);

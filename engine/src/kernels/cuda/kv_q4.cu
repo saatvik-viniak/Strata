@@ -96,14 +96,11 @@ __device__ __forceinline__ void q4_store(uint8_t* pool, long long row, int b, in
     if (lane < 16) blk->qs[lane] = byte;
 }
 
-// One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
-__global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
-                                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
-                                    int step_stride, int planes,
-                                    const float* __restrict__ kcur, const float* __restrict__ vcur,
-                                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
-    const int step_idx = (int) (blockIdx.z / (unsigned) planes);
-    const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
+__device__ __forceinline__ void kv_append_q4_body(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                                  const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                                  int step_stride, int step_idx, bool is_v,
+                                                  const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                                  int kv_heads, int head_dim, int page_size, const KvHostPools& host) {
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
     const int h = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
@@ -115,6 +112,28 @@ __global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restr
     if (host.k_q4 != nullptr)
         q4_store(is_v ? host.v_q4 : host.k_q4, ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size), b, t,
                  d, byte);
+}
+
+// One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
+__global__ void kv_append_q4_kernel(uint8_t* __restrict__ k_q4, uint8_t* __restrict__ v_q4,
+                                    const int32_t* __restrict__ table, const int32_t* __restrict__ step,
+                                    int step_stride, int planes,
+                                    const float* __restrict__ kcur, const float* __restrict__ vcur,
+                                    int kv_heads, int head_dim, int page_size, KvHostPools host) {
+    const int step_idx = (int) (blockIdx.z / (unsigned) planes);
+    const bool is_v = (blockIdx.z % (unsigned) planes) == 1u;
+    kv_append_q4_body(k_q4, v_q4, table, step, step_stride, step_idx, is_v, kcur, vcur, kv_heads, head_dim, page_size, host);
+}
+
+template <bool SINGLE_PLANE>
+__global__ void kv_append_q4_groups_kernel(KvQ4Groups gr, int max_tok, int step_stride, int kv_heads,
+                                           int head_dim, int page_size) {
+    const int z = SINGLE_PLANE ? (int) blockIdx.z : (int) (blockIdx.z >> 1);
+    const int gi = z / max_tok, j = z - gi * max_tok;
+    if (j >= gr.ntok[gi]) return;
+    const bool is_v = SINGLE_PLANE ? false : ((blockIdx.z & 1) == 1);
+    kv_append_q4_body(gr.k_q4[gi], gr.v_q4[gi], gr.table[gi], gr.step[gi], step_stride, j, is_v,
+                      gr.kcur[gi], gr.vcur[gi], kv_heads, head_dim, page_size, gr.host[gi]);
 }
 
 // The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
@@ -203,6 +222,30 @@ void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table,
         k_q4, v_q4, page_table, step, step_stride, planes, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
         (int) s.page_size, host ? *host : KvHostPools{});
     check("kv_append_q4 launch");
+}
+
+bool kv_append_q4_groups(const KvQ4Groups& g, int step_stride, const QsaShapes& s, void* stream, bool single_plane) {
+    need_256(s, "kv_append_q4 (groups)");
+    if (g.n < 1 || g.n > KvQ4Groups::kMax) return false;
+    int max_tok = 0;
+    for (int i = 0; i < g.n; ++i) {
+        if (g.ntok[i] < 1 || !g.k_q4[i] || !g.table[i] || !g.step[i]) return false;
+        if (!single_plane && !g.v_q4[i]) return false;
+        for (int j = 0; j < i; ++j)
+            if (g.k_q4[j] == g.k_q4[i] || (!single_plane && g.v_q4[j] == g.v_q4[i])) return false;
+        max_tok = max_tok > g.ntok[i] ? max_tok : g.ntok[i];
+    }
+    const int planes = single_plane ? 1 : 2;
+    if ((long long) g.n * max_tok * planes > 65535) return false;
+    const dim3 grid((unsigned) s.n_head_kv, (unsigned) (s.head_dim / QK4_0), (unsigned) (planes * g.n * max_tok));
+    if (single_plane)
+        kv_append_q4_groups_kernel<true><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            g, max_tok, step_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    else
+        kv_append_q4_groups_kernel<false><<<grid, 32, 0, (cudaStream_t) stream>>>(
+            g, max_tok, step_stride, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size);
+    check("kv_append_q4 (groups) launch");
+    return true;
 }
 
 void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,

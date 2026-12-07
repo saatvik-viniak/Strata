@@ -12,6 +12,7 @@
 // k_q4/v_q4, the same block granule), so both options combine.
 #pragma once
 
+#include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 
 #include <cstdint>
@@ -50,6 +51,23 @@ void kv_append_q4_step(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, 
 void kv_append_q4_steps(uint8_t* k_q4, uint8_t* v_q4, const int32_t* page_table, const int32_t* step,
                         int step_stride, int n_steps, const float* kcur, const float* vcur, const QsaShapes& s,
                         void* stream, const KvHostPools* host = nullptr);
+
+/// cuda (batch c4/c8): several slots' kv_append_q4_steps calls in one launch (bit-identical).
+/// single_plane = true: plane-0 only (for k8v4 hybrid V-half folded onto k_q4/kcur).
+struct KvQ4Groups {
+    static constexpr int kMax = 16;
+    uint8_t* k_q4[kMax] = {};
+    uint8_t* v_q4[kMax] = {};
+    const int32_t* table[kMax] = {};
+    const int32_t* step[kMax] = {};
+    const float* kcur[kMax] = {};
+    const float* vcur[kMax] = {};
+    KvHostPools host[kMax] = {};
+    int ntok[kMax] = {};
+    int n = 0;
+};
+bool kv_append_q4_groups(const KvQ4Groups& groups, int step_stride, const QsaShapes& s, void* stream,
+                         bool single_plane = false);
 
 /// The prompt path: T consecutive (rotated) cells from pos0, K/V [T, n_head_kv, 256]; also into `stage` (identity
 /// layout, the one-layer staging pool of a streamed session) when given.
