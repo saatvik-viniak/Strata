@@ -8268,15 +8268,17 @@ int main(int argc, char** argv) {
         pm_drafts = std::clamp(std::atoi(std::getenv("STRATA_PIPED_MTP")), 1,
                                std::max(1, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)));
     }
-    // STRATA_PIPED_MTP_ADAPTIVE=1 (opt-in): when fewer than GS slots are active in a pipelined group, spend the
-    // group's unused kVerifyNarrowT row budget on deeper MTP draft chains (up to --spec - 1, e.g. 3 drafts/slot for
-    // 1-2 active slots in a 4-slot group, falling back smoothly to pm_drafts=1 when 3-4 slots are active).
-    const bool pm_adaptive = [&] {
+    // STRATA_PIPED_MTP_ADAPTIVE=1..N (opt-in): when <=2 slots are active in a pipelined group, spend the
+    // group's unused kVerifyNarrowT row budget on fixed-layout deeper MTP draft chains (up to min(N, --spec - 1)
+    // when N>=2, or --spec - 1 when N==1; falls cleanly back to pm_drafts=1 when >=3 slots are active).
+    const int pm_adapt_env = [&] {
         const char* e = std::getenv("STRATA_PIPED_MTP_ADAPTIVE");
-        return piped_mtp && e != nullptr && e[0] != '\0' && e[0] != '0';
+        return (piped_mtp && e != nullptr && e[0] != '\0') ? std::max(0, std::atoi(e)) : 0;
     }();
+    const bool pm_adaptive = pm_adapt_env > 0;
     const int pm_max_drafts = pm_adaptive
-        ? std::max(pm_drafts, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1))
+        ? std::clamp(pm_adapt_env >= 2 ? pm_adapt_env : (o.spec - 1),
+                     pm_drafts, std::max(pm_drafts, std::min(o.spec - 1, (int) strata::kernels::kVerifyNarrowT - 1)))
         : pm_drafts;
     // STRATA_PIPED_LOOKUP (opt-in, #5864, off until the two-card measurement: =1 with STRATA_PIPED_MTP and the prompt
     // lookup, --suffix-draft): a slot's window in
@@ -13970,7 +13972,7 @@ int main(int argc, char** argv) {
                     gs.ver.set_remote_expert_opt(remote_opt.get());
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
-                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    if (batch_mtp) gs.ver.set_batch_graph_limit(pm_adaptive ? 128 : 64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
@@ -14059,7 +14061,7 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        if (batch_mtp) ver.set_batch_graph_limit(pm_adaptive ? 128 : 64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
@@ -18354,10 +18356,19 @@ int main(int argc, char** argv) {
             const float* prob = slot_mtp[(size_t) b]->chain_prob();
             sl.n_drafts = 1;
             sl.draft[0] = tok[0];
-            const int cap_d = pm_adaptive ? std::min(pm_max_drafts, std::max(1, sl.draft_cap)) : pm_drafts;
-            while (sl.n_drafts < cap_d && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
-                sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
-                ++sl.n_drafts;
+            if (pm_adaptive) {
+                // Fixed deterministic draft count per group occupancy prevents CUDA graph layout explosion
+                // (variable prob truncation creates 3^4 keys/group and thrashes the graph LRU).
+                const int cap_d = std::min(pm_max_drafts, std::max(1, sl.draft_cap));
+                while (sl.n_drafts < cap_d) {
+                    sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
+                    ++sl.n_drafts;
+                }
+            } else {
+                while (sl.n_drafts < pm_drafts && prob[sl.n_drafts - 1] >= (float) o.spec_min_p) {
+                    sl.draft[(size_t) sl.n_drafts] = tok[sl.n_drafts];
+                    ++sl.n_drafts;
+                }
             }
             sl.draft_ready = true;
             return 1;
