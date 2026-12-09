@@ -30,6 +30,8 @@ struct QsaAttnPools {
     const uint16_t* v_scale = nullptr;
     const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
     const uint8_t* v_q4 = nullptr;
+    const uint8_t* k_seal = nullptr;    ///< seal4 SealBlock4 [block16][kv_head][half][1136 B] (kv_seal4.hpp); page = 16 tokens
+    const uint8_t* v_seal = nullptr;
     const int32_t* page_table = nullptr;
     /// `--kv fp8` (kv_fp8.hpp): k_q / v_q hold E4M3 bytes instead of int8 codes (same layout and scales).  Takes the process-wide
     /// switch at construction, so every site that builds pools gets it; false (the default) leaves every kernel as it was.
