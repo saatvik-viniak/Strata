@@ -1766,6 +1766,10 @@ struct Prefill::Impl {
         int32_t* idsw_host = nullptr;
         size_t idsw_host_n = 0;
         int64_t free_mib = 0;                // VRAM free when the buffers were sized (the log line)
+        // STRATA_PREFILL_LM_POOL_MIB: one allocation reserved at init, before the KV and the caches take the free VRAM; a
+        // multi-prompt read (run_multi) carves its super-chunk from it instead of a cudaMalloc of what is free then
+        void* pool = nullptr;
+        size_t pool_bytes = 0;
         // host mode: the residual rows of two sub-chunks on the device in turn (the chunk's R and R2), so the copy
         // stream uploads the next one and downloads the last one while the compute stream works on this one
         float* R2 = nullptr;
@@ -1865,6 +1869,13 @@ void Prefill::reset() {
 
 void Prefill::release() {
     if (!impl_) return;
+    if (impl_->lm.pool) {
+        if (impl_->cs) cudaStreamSynchronize(impl_->cs);
+        if (impl_->lm.dev == impl_->lm.pool) impl_->lm.dev = nullptr;
+        cudaFree(impl_->lm.pool);
+        impl_->lm.pool = nullptr;
+        impl_->lm.pool_bytes = 0;
+    }
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -2806,6 +2817,24 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         return false;
     }
     pf_mark("init: carve (all buffers of the chunk)", tr_last, o.tr_asked);
+    {
+        static const int64_t pool_mib = [] { const char* e = std::getenv("STRATA_PREFILL_LM_POOL_MIB"); return e ? (int64_t) std::atoll(e) : (int64_t) 0; }();
+        if (pool_mib > 0 && m.lm.pool == nullptr) {
+            void* pp = nullptr;
+            if (cudaMalloc(&pp, (size_t) pool_mib << 20) == cudaSuccess) {
+                m.lm.pool = pp;
+                m.lm.pool_bytes = (size_t) pool_mib << 20;
+                int wd = -1;
+                if (cudaGetDevice(&wd) != cudaSuccess) { (void) cudaGetLastError(); wd = -1; }
+                std::fprintf(stderr, "strata prefill: STRATA_PREFILL_LM_POOL_MIB: %lld MiB kept on CUDA%d for multi-prompt reads\n",
+                             (long long) pool_mib, wd);
+            } else {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "strata prefill: STRATA_PREFILL_LM_POOL_MIB: %lld MiB do not fit; multi-prompt reads size from free VRAM\n",
+                             (long long) pool_mib);
+            }
+        }
+    }
     if (pf_alloc_trace())
         std::fprintf(stderr, "prefill alloc trace: Alloc takes: %llu cudaMallocs, asked %lld MiB, free fell %lld MiB over them (bytes_needed counts %lld MiB for this chunk's own buffers; o.used %lld MiB)\n",
                      (unsigned long long) o.tr_n, (long long) (o.tr_asked >> 20), (long long) o.tr_drop,
@@ -8581,7 +8610,7 @@ void Prefill::lm_release() {
     const core::OnDevice on_device(m.device);
     if (m.lm.dev) {
         cudaStreamSynchronize(m.cs);
-        cudaFree(m.lm.dev);
+        if (m.lm.dev != m.lm.pool) cudaFree(m.lm.dev);   // (the STRATA_PREFILL_LM_POOL_MIB reservation stays)
     }
     m.lm.dev = nullptr;
     m.lm.mixed = m.lm.acc = m.lm.inj = m.lm.R = m.lm.w = m.lm.R2 = nullptr;
@@ -8651,7 +8680,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     {
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) { why = "a layer needs the WMMA tiles"; return 0; }
+            // a layer only the WMMA tiles run in run_impl (pf_wmma: IQ1_M) takes this walk's FP16 path (lm_run: each expert dequantized
+            // to FP16 once per super-chunk, then two FP16 GEMMs), which needs the FP16 buffers
+            if (l < (int64_t) mp.wmma_only.size() && mp.wmma_only[(size_t) l]) {
+                bool dq_ok = m.Xs != nullptr && m.Hh != nullptr;
+                for (int i = 0; i < DQ; ++i) dq_ok = dq_ok && m.dq_gu[i] && m.dq_d[i];
+                if (!dq_ok) { why = "a layer needs the WMMA tiles (no FP16 buffers for it)"; return 0; }
+            }
             if (!lay.native) continue;
             const auto& f = lay.fmt[(size_t) l];
             if (f.had_gu || f.had_d) { why = "an APR (Hadamard-folded) layer"; return 0; }
@@ -8681,7 +8716,8 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     };
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - lm_margin_bytes(lm_by_default_);
+    const bool use_pool = lm_force_ && m.lm.pool != nullptr && m.lm.dev == nullptr;   // run_multi: the init-time reservation
+    const int64_t room = use_pool ? (int64_t) m.lm.pool_bytes - 4096 : (int64_t) free_b - lm_margin_bytes(lm_by_default_);
     m.lm.free_mib = (int64_t) (free_b >> 20);
     auto fit = [&](bool r_dev) {   // the largest super-chunk (a multiple of the chunk) that fits `room`
         int64_t s = S;
@@ -8734,7 +8770,9 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     }
     const uint64_t bytes = dev_bytes(s_use, r_dev);
     void* d = nullptr;
-    if (cudaMalloc(&d, bytes) != cudaSuccess) {
+    if (use_pool) {
+        d = m.lm.pool;
+    } else if (cudaMalloc(&d, bytes) != cudaSuccess) {
         cudaGetLastError();
         why = "the super-chunk's buffers (" + std::to_string(bytes >> 20) + " MiB) do not fit";
         return 0;
@@ -9067,11 +9105,12 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
         }
         const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
         const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
-        const bool fz_l = lb.xa != nullptr && lm_fused_layer(l, m.group_cap > 0);
+        const bool wmma_lm = (size_t) l < mmq_plan().wmma_only.size() && mmq_plan().wmma_only[(size_t) l] != 0;   // run_impl's WMMA-only layer: FP16 path here
+        const bool fz_l = lb.xa != nullptr && !wmma_lm && lm_fused_layer(l, m.group_cap > 0);
         // a layer MMQ does not take runs run_impl's FP16 path (port, 2026-10-24): each expert dequantized to FP16 once
         // per super-chunk, then per entry its rows' FP16 inputs (lb.mixed_h, the bits run_impl's gather reads) through
         // two FP16 GEMMs into the group's Dm rows; the group's rows are added per token as on the MMQ path
-        const bool fp16_l = !mmq_plan().layer[(size_t) l] && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
+        const bool fp16_l = (!mmq_plan().layer[(size_t) l] || wmma_lm) && !fz_l;   // (fz_l without an MMQ layer: a build without MMQ, a layer of the plan's `fo` set)
         for (int32_t e = 0; e < NEr; ++e) off[(size_t) e + 1] = off[(size_t) e] + cnt[(size_t) e];
         // ---- the routed experts in id order (or GPUOS readiness-tier + row-count order when STRATA_MMQ_TIER_SORT=1 /
         // STRATA_MMQ_RESIDENT_SORT_NE=1): resident ones from the cache, the others staged once (run_impl's walk)
