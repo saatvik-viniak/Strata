@@ -38,6 +38,20 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
+    /// Seal4 prompt-attention auxiliaries (kv_seal4.hpp; null unless k_seal is set): the device-mapped host
+    /// mirrors of the sealed pools (for blocks the streamed resolve did not bring in) and the always-resident
+    /// FP16 sink/ring + sealed boundary the Volta prompt kernel dequantizes the unsealed tail from.
+    const uint8_t* host_k_seal = nullptr;
+    const uint8_t* host_v_seal = nullptr;
+    const uint16_t* seal_k_sink = nullptr;
+    const uint16_t* seal_v_sink = nullptr;
+    const uint16_t* seal_k_ring = nullptr;
+    const uint16_t* seal_v_ring = nullptr;
+    const int32_t* seal_sealed_until = nullptr;
+    const uint16_t* seal_host_k_sink = nullptr;
+    const uint16_t* seal_host_v_sink = nullptr;
+    const uint16_t* seal_host_k_ring = nullptr;
+    const uint16_t* seal_host_v_ring = nullptr;
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {

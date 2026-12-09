@@ -805,9 +805,12 @@ uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 int64_t qsa_kv_resident_verify_min(const ModelGeometry& g, int64_t rows) {
     const QsaShapes s = qsa_shapes(g);
     const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
-    const int64_t max_pages_per_q = (cap + s.page_size - 1) / s.page_size + 1;   // verify.cpp:2564's term
-    const int64_t by_rows = std::max<int64_t>(rows, 1) * max_pages_per_q * s.page_size;
-    return std::max(qsa_kv_resident_min(), by_rows);
+    const int64_t ps = g_kv_seal ? (int64_t) strata::kernels::kSealBlockToks : (int64_t) s.page_size;   // seal granule is 16 cells
+    const int64_t max_pages_per_q = (cap + ps - 1) / ps + 1;   // verify.cpp:2564's term (at this state's granule)
+    const int64_t by_rows = std::max<int64_t>(rows, 1) * max_pages_per_q * ps;
+    // A streamed seal window also needs the resolve kernel's 1024-slot floor (kv_stream.cu): 1024 16-token
+    // blocks = 16384 cells, which the 8-row term above already exceeds but a 1-2 row caller would not.
+    return std::max({qsa_kv_resident_min(), by_rows, g_kv_seal ? (int64_t) 1024 * ps : (int64_t) 0});
 }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
@@ -901,6 +904,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         uint8_t* v_seal = c.take<uint8_t>(seal_pool);
         uint8_t* aux = c.take_bytes(strata::kernels::kv_seal_aux_bytes((int) s.n_head_kv, (int) s.head_dim));
         strata::kernels::kv_seal4_assign_aux(st.seal, k_seal, v_seal, aux, (int) s.n_head_kv, (int) s.head_dim, 4);
+        // S4b streamed destinations, bound below once the page table and host mirror exist (null = fully
+        // resident / no mirror writes); assign_aux does not touch them, and a fresh state starts null.
+        st.seal.page_table = nullptr;
+        st.seal.host_k_seal = st.seal.host_v_seal = nullptr;
+        st.seal.host_k_sink = st.seal.host_v_sink = st.seal.host_k_ring = st.seal.host_v_ring = nullptr;
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -918,6 +926,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
     }
     st.page_table = c.take<int32_t>((uint64_t) pages);
+    if (st.kv_seal) st.seal.page_table = st.page_table;   // the 16-cell residency map the seal kernels read (identity when mode 0)
     st.n_pages = pages;
     st.max_cells = max_cells;
     st.map = strata::kernels::KvStreamMap{};
@@ -965,7 +974,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.host_allocation_bytes = 0;
     if (p.mode != 0) {
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
+        // Seal4's host mirror also carries the FP16 sink+ring (the append writes them token by token, S4b),
+        // so the allocation grows by the aux size; every other format keeps the 4*256 slack pattern.
+        const uint64_t bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) +
+                               (st.kv_seal ? (uint64_t) strata::kernels::kv_seal_aux_bytes((int) s.n_head_kv, (int) s.head_dim) : 0) +
+                               4 * 256;
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
         if ((h = kv_host_alloc(bytes)) == nullptr ||
@@ -986,6 +999,16 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             const uint64_t seal_pool = (uint64_t) pages * strata::kernels::kv_seal_block_pool_bytes((int) s.n_head_kv, (int) s.head_dim, 4);
             st.host.k_seal = hc.take<uint8_t>(seal_pool);
             st.host.v_seal = hc.take<uint8_t>(seal_pool);
+            // The sink/ring mirrors in the same order kv_seal4_assign_aux carves the VRAM aux (k, v, ring k, v);
+            // these are the device-mapped pointers the seal append kernels write (S4b host destinations).
+            const size_t sink_b = ((size_t) strata::kernels::kSealSinkToks * s.n_head_kv * s.head_dim * 2 + 15) & ~size_t(15);
+            const size_t ring_b = ((size_t) strata::kernels::kSealRingToks * s.n_head_kv * s.head_dim * 2 + 15) & ~size_t(15);
+            st.seal.host_k_seal = st.host.k_seal;
+            st.seal.host_v_seal = st.host.v_seal;
+            st.seal.host_k_sink = (uint16_t*) hc.take_bytes(sink_b);
+            st.seal.host_v_sink = (uint16_t*) hc.take_bytes(sink_b);
+            st.seal.host_k_ring = (uint16_t*) hc.take_bytes(ring_b);
+            st.seal.host_v_ring = (uint16_t*) hc.take_bytes(ring_b);
         } else if (st.kv_hybrid) {
             st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
             st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / strata::kernels::KV_Q8_GROUP));
@@ -1072,7 +1095,15 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
     strata::kernels::QsaAttnPools pools;
     pools.page_table = st.page_table;
-    if (st.kv_seal) { pools.k_seal = st.seal.k_seal; pools.v_seal = st.seal.v_seal; }
+    if (st.kv_seal) {
+        pools.k_seal = st.seal.k_seal; pools.v_seal = st.seal.v_seal;
+        pools.host_k_seal = st.seal.host_k_seal; pools.host_v_seal = st.seal.host_v_seal;
+        pools.seal_k_sink = st.seal.k_sink; pools.seal_v_sink = st.seal.v_sink;
+        pools.seal_k_ring = st.seal.k_ring; pools.seal_v_ring = st.seal.v_ring;
+        pools.seal_sealed_until = st.seal.sealed_until;
+        pools.seal_host_k_sink = st.seal.host_k_sink; pools.seal_host_v_sink = st.seal.host_v_sink;
+        pools.seal_host_k_ring = st.seal.host_k_ring; pools.seal_host_v_ring = st.seal.host_v_ring;
+    }
     else if (st.kv_hybrid) { pools.k_q = st.k_q; pools.k_scale = st.k_scale; pools.v_q4 = st.v_q4; }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
     else if (st.kv_int8) { pools.k_q = st.k_q; pools.v_q = st.v_q; pools.k_scale = st.k_scale; pools.v_scale = st.v_scale; }
@@ -1281,7 +1312,14 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
-if (st.kv_hybrid) {
+if (st.kv_seal) {
+    // Seal4 (kv_seal4.hpp): K/V enter unrotated; the codec's own sign+FWHT-128 rotation lives inside the
+    // append/attention kernels (sink/ring exact FP16, sealed 16-token blocks lagging 32 tokens, sealed_until
+    // rewound on a behind-boundary append - S4b). Graph-capturable: fixed addresses, device positions only.
+    // Call-site wiring follows upstream #7707 by darl0510 (no turbo4 code).
+    strata::kernels::kv_seal4_append_dev(st.seal, b.kcur, b.vcur, 1, st.step, (int) strata::kernels::kStepCount,
+                                         (int) g.n_head_kv, (int) g.head_dim, stream);
+} else if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
     // unused half's lanes onto the used pool (a bit-identical duplicate write), so no kernel variants exist.
@@ -1301,7 +1339,7 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
 }
 if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_seal) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid && !st.kv_seal) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
     try {
         native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
             (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
@@ -1338,7 +1376,17 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
-    if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
+    if (st.kv_seal) {
+        // Seal4 fused attention (kv_seal4.hpp): rotates q internally, reads sealed blocks through the
+        // 16-cell page_table (host mirror for a block the resolve missed), and unrotates the sealed-value
+        // sum itself - so no kv_rot output rotation below, and the gather/native-flash fallbacks (which
+        // would read a null fp16 pool) are bypassed outright. Scratch: n_splits=8 at N=1 needs
+        // nh*8*(hd+2) floats; attn_scratch carries cap-chunked decode scratch (>= that at every cap).
+        if (g.head_dim != 256) { err = "qsa_layer: seal4 attention needs head_dim 256"; return false; }
+        strata::kernels::kv_seal4_attention(st.seal, b.qcur, b.ids, st.step, (int) strata::kernels::kStepCount,
+                                            (int) cap, 1, (int) g.n_head, (int) g.n_head_kv, (int) g.head_dim,
+                                            b.attn_scratch, b.attn, stream);
+    } else if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);
     } else {
