@@ -324,6 +324,95 @@ int main() {
         check(e < 1e-3, "rollback attention follows divergent tokens");
     }
 
+    // ---- 4. multi-run (multi-slot) fused append + attention == per-run calls (S10) ----
+    {
+        const int R = 3, rows[R] = {1, 3, 2}, P0[R] = {400, 577, 803}, ITERS = 40;
+        const int NR = rows[0] + rows[1] + rows[2];
+        const size_t w = (size_t) NKV * HD;
+        std::vector<k::KvSeal4State> A, B;
+        for (int r = 0; r < R; ++r) {
+            A.push_back(make_state(NB, false));
+            B.push_back(make_state(NB, false));
+            for (auto* st : {&A.back(), &B.back()})
+                k::kv_seal4_append_host(*st, dK, dV, P0[r], 0, NKV, HD, nullptr);
+        }
+        ck(cudaStreamSynchronize(nullptr), "mr prefill");
+        float* dKc = dalloc<float>((size_t) NR * w);
+        float* dVc = dalloc<float>((size_t) NR * w);
+        int32_t* dSt = dalloc<int32_t>((size_t) NR * k::kStepCount);
+        int pos[R] = {P0[0], P0[1], P0[2]};
+        auto stage = [&]() {   // rows of run r = the next rows[r] tokens of the history at pos[r]
+            std::vector<int32_t> stp((size_t) NR * k::kStepCount, 0);
+            for (int r = 0, t = 0; r < R; ++r)
+                for (int i = 0; i < rows[r]; ++i, ++t) {
+                    const int p = pos[r] + i;
+                    ck(cudaMemcpy(dKc + t * w, histK.data() + (size_t) p * w, w * 4, cudaMemcpyDefault), "mr k");
+                    ck(cudaMemcpy(dVc + t * w, histV.data() + (size_t) p * w, w * 4, cudaMemcpyDefault), "mr v");
+                    stp[(size_t) t * k::kStepCount + k::kStepPos] = p;
+                    stp[(size_t) t * k::kStepCount + k::kStepNKv] = p + 1;
+                    stp[(size_t) t * k::kStepCount + k::kStepWidth] = p + 1;
+                }
+            ck(cudaMemcpy(dSt, stp.data(), stp.size() * 4, cudaMemcpyDefault), "mr steps");
+        };
+        const k::KvSeal4State* bp[R] = {&B[0], &B[1], &B[2]};
+        bool launched = true;
+        for (int it = 0; it < ITERS; ++it) {
+            stage();
+            for (int r = 0, t = 0; r < R; t += rows[r], ++r)
+                k::kv_seal4_append_dev(A[r], dKc + t * w, dVc + t * w, rows[r], dSt + t * k::kStepCount, k::kStepCount, NKV, HD, nullptr);
+            launched = k::kv_seal4_append_runs(bp, rows, R, dKc, dVc, dSt, k::kStepCount, NKV, HD, nullptr) && launched;
+            ck(cudaStreamSynchronize(nullptr), "mr append");
+            if (it + 1 < ITERS) for (int r = 0; r < R; ++r) pos[r] += rows[r];
+        }
+        check(launched, "multi-run append launched");
+        auto same_bytes = [&](const void* a, const void* b, size_t n) {
+            std::vector<uint8_t> ha(n), hb(n);
+            ck(cudaMemcpy(ha.data(), a, n, cudaMemcpyDefault), "cmp a");
+            ck(cudaMemcpy(hb.data(), b, n, cudaMemcpyDefault), "cmp b");
+            return std::memcmp(ha.data(), hb.data(), n) == 0;
+        };
+        const size_t sink_b = (size_t) k::kSealSinkToks * w * 2, ring_b = (size_t) k::kSealRingToks * w * 2;
+        bool eq = true;
+        for (int r = 0; r < R; ++r) {
+            eq = eq && same_bytes(A[r].k_seal, B[r].k_seal, poolB * NB) && same_bytes(A[r].v_seal, B[r].v_seal, poolB * NB);
+            eq = eq && same_bytes(A[r].k_sink, B[r].k_sink, sink_b) && same_bytes(A[r].v_sink, B[r].v_sink, sink_b);
+            eq = eq && same_bytes(A[r].k_ring, B[r].k_ring, ring_b) && same_bytes(A[r].v_ring, B[r].v_ring, ring_b);
+            eq = eq && same_bytes(A[r].sealed_until, B[r].sealed_until, 4);
+            std::printf("seal4 multi-run: run %d sealed_until=%d\n", r, k::kv_seal4_sealed_until_sync(B[r]));
+        }
+        check(eq, "multi-run append byte-identical to per-run appends");
+        std::printf("seal4 multi-run append: %s\n", eq ? "byte-identical" : "MISMATCH");
+
+        // attention over the last staged rows: per-run kv_seal4_attention vs one kv_seal4_attention_runs
+        std::vector<float> qq((size_t) NR * NH * HD);
+        for (auto& v : qq) v = nd(rng);
+        float* dQm = dalloc<float>(qq.size());
+        ck(cudaMemcpy(dQm, qq.data(), qq.size() * 4, cudaMemcpyDefault), "mr q");
+        int32_t* dIdm = dalloc<int32_t>((size_t) NR * CAP);
+        {
+            std::vector<int32_t> ids((size_t) NR * CAP);
+            for (int t = 0; t < NR; ++t)
+                for (int i = 0; i < CAP; ++i) ids[(size_t) t * CAP + i] = i;
+            ck(cudaMemcpy(dIdm, ids.data(), ids.size() * 4, cudaMemcpyDefault), "mr ids");
+        }
+        const size_t row_sc = (size_t) NH * 32 * (HD + 2);
+        float* dSc = dalloc<float>(row_sc * NR);
+        float* o1 = dalloc<float>((size_t) NR * NH * HD);
+        float* o2 = dalloc<float>((size_t) NR * NH * HD);
+        for (int r = 0, t = 0; r < R; t += rows[r], ++r)
+            k::kv_seal4_attention(A[r], dQm + (size_t) t * NH * HD, dIdm + (size_t) t * CAP, dSt + t * k::kStepCount, k::kStepCount,
+                                  CAP, rows[r], NH, NKV, HD, dSc + t * row_sc, o1 + (size_t) t * NH * HD, nullptr);
+        const bool ok = k::kv_seal4_attention_runs(bp, rows, R, dQm, dIdm, dSt, k::kStepCount, CAP, NH, NKV, HD, dSc, row_sc, o2, nullptr);
+        ck(cudaStreamSynchronize(nullptr), "mr attn");
+        check(ok, "multi-run attention launched");
+        std::vector<float> g1((size_t) NR * NH * HD), g2(g1.size());
+        ck(cudaMemcpy(g1.data(), o1, g1.size() * 4, cudaMemcpyDefault), "o1");
+        ck(cudaMemcpy(g2.data(), o2, g2.size() * 4, cudaMemcpyDefault), "o2");
+        const double e = rel_rms(g2, g1);
+        std::printf("seal4 multi-run attn: rel-RMS fused vs per-run = %.7f\n", e);
+        check(e < 1e-4, "multi-run attention matches per-run attention");
+    }
+
     if (g_fail == 0) std::printf("kv_seal4_parity: ALL PASSED\n");
     else std::fprintf(stderr, "kv_seal4_parity: %d FAILURES\n", g_fail);
     return g_fail != 0;

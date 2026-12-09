@@ -2827,6 +2827,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, s, cs, &st.host);
                 } else {
                 bool kv_grouped = false;
+                int kv_seal_tail = -1;   // first row still to append per-run after a partial grouped seal append
                 if (batch_rec_ && batch_append_groups_on()) {
                     const QsaState& st0 = slot_ss(tb).qsa_states[qi];
                     if (st0.kv_hybrid) {
@@ -2860,6 +2861,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const bool v_ok = k_ok && strata::kernels::kv_append_q4_groups(vg, kStepCount, s, cs, true);
                             kv_grouped = v_ok;
                         }
+                    } else if (st0.kv_seal) {
+                        // Seal4: every slot-run's write/encode/advance in 3 launches total (chunks of <= 16 runs).
+                        const strata::kernels::KvSeal4State* rs[strata::kernels::kSeal4MaxRuns];
+                        int rr[strata::kernels::kSeal4MaxRuns];
+                        bool fits = true;
+                        for (int t = tb; t < te && fits;) {
+                            const int c0 = t;
+                            int nr = 0;
+                            while (t < te && nr < strata::kernels::kSeal4MaxRuns) {
+                                const QsaState& st = slot_ss(t).qsa_states[qi];
+                                const int t2 = run_end(t, te, slot_runs && !g_no_batch_kv);
+                                if (!st.kv_seal || t2 - t > 16) { fits = false; break; }
+                                rs[nr] = &st.seal; rr[nr++] = t2 - t;
+                                t = t2;
+                            }
+                            if (!fits) {
+                                // nothing launched for this chunk; earlier chunks are done: finish per-run below
+                                if (c0 != tb) { fits = true; kv_seal_tail = c0; }
+                                break;
+                            }
+                            if (!strata::kernels::kv_seal4_append_runs(rs, rr, nr, kcur_ + c0 * NKV * HD, vcur_ + c0 * NKV * HD,
+                                                                       step_ + c0 * kStepCount, kStepCount, (int) NKV,
+                                                                       (int) HD, cs)) {
+                                if (c0 != tb) kv_seal_tail = c0; else fits = false;
+                                break;
+                            }
+                        }
+                        kv_grouped = fits && kv_seal_tail < 0;
                     } else if (st0.kv_int8 && !st0.kv_q4) {
                         strata::kernels::KvQ8Groups kg;
                         bool fits = true;
@@ -2880,7 +2909,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         kv_grouped = fits && strata::kernels::kv_append_q8_groups(kg, kStepCount, (int) (NKV * HD), s, cs, false);
                     }
                 }
-                for (int t = tb; t < te && !kv_grouped;) {
+                for (int t = (kv_seal_tail >= 0 ? kv_seal_tail : tb); t < te && !kv_grouped;) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
@@ -2940,7 +2969,42 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // per row per layer). Rows of a run share the seal state and their q/sel/step rows are
                 // contiguous; the per-row scratch slices are contiguous at the same stride, and the kernel's
                 // [N][nh][splits][258] scratch layout fits each slice (splits clamped to the cap budget).
+                static const bool seal_fused_on = [] {
+                    const char* e = std::getenv("STRATA_SEAL4_FUSED");
+                    return !(e && e[0] == '0');
+                }();
                 auto seal_attn_rows = [&](int t0, int t1) {
+                    if (seal_fused_on && batch_rec_ && t1 - t0 > 1) {
+                        // One grouped launch + one merge across every slot-run in the window (chunks of
+                        // <= kSeal4MaxRuns runs / kSeal4MaxRows rows) instead of 2 launches per slot.
+                        const strata::kernels::KvSeal4State* rs[strata::kernels::kSeal4MaxRuns];
+                        int rr[strata::kernels::kSeal4MaxRuns];
+                        int t = t0;
+                        bool ok = true;
+                        while (t < t1 && ok) {
+                            const int c0 = t;
+                            int nr = 0;
+                            while (t < t1 && nr < strata::kernels::kSeal4MaxRuns) {
+                                int t2 = t + 1;
+                                while (t2 < t1 && brow_[(size_t) t2] == brow_[(size_t) t]) ++t2;
+                                if (t2 - c0 > strata::kernels::kSeal4MaxRows) break;
+                                rs[nr] = &slot_ss(t).qsa_states[qi].seal;
+                                rr[nr++] = t2 - t;
+                                t = t2;
+                            }
+                            if (nr == 0) { ok = false; t = c0; break; }
+                            if (!strata::kernels::kv_seal4_attention_runs(
+                                    rs, rr, nr, qcur_ + c0 * NH * HD, sel_ + (size_t) c0 * cap_, step_ + c0 * kStepCount,
+                                    kStepCount, (int) cap_, (int) NH, (int) NKV, (int) HD,
+                                    attn_scratch_ + (size_t) c0 * attn_scratch_floats_, attn_scratch_floats_,
+                                    attn_ + c0 * NH * HD, cs)) {
+                                ok = false;
+                                t = c0;
+                            }
+                        }
+                        if (ok) return;
+                        t0 = t;   // per-run fallback for whatever was not launched
+                    }
                     for (int t = t0; t < t1;) {
                         int t2 = t + 1;
                         if (batch_rec_) while (t2 < t1 && brow_[(size_t) t2] == brow_[(size_t) t]) ++t2;

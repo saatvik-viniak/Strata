@@ -143,4 +143,17 @@ void kv_seal4_dequant_pool(const KvSeal4State& st, uint16_t* k_out, uint16_t* v_
 void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
                         int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, void* stream);
 
+// Multi-slot fused attention: one grouped launch + one merge over rows from up to kSeal4MaxRuns
+// different seal4 states (slots). Rows are contiguous per run: run r owns run_rows[r] rows in order.
+// Row t's scratch block starts at attn_scratch + t*scratch_row_floats (the caller's per-row stride).
+// Returns false (nothing launched) when the shape is unsupported; callers then fall back to per-run calls.
+inline constexpr int kSeal4MaxRows = 64;
+inline constexpr int kSeal4MaxRuns = 16;
+bool kv_seal4_attention_runs(const KvSeal4State* const* run_states, const int* run_rows, int n_runs, const float* q,
+                             const int32_t* sel_ids, const int32_t* steps, int step_stride, int cap, int nh, int nkv, int hd,
+                             float* attn_scratch, size_t scratch_row_floats, float* out, void* stream);
+// Multi-run append (each run 1..16 rows, rows contiguous per run): 3 launches total for all runs.
+bool kv_seal4_append_runs(const KvSeal4State* const* run_states, const int* run_rows, int n_runs, const float* k,
+                          const float* v, const int32_t* steps, int step_stride, int nkv, int hd, void* stream);
+
 }  // namespace strata::kernels
