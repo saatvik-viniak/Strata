@@ -48,8 +48,7 @@ bool seal4_aux_sealed_until(const uint8_t* aux, size_t n, const Seal4SnapLayout&
     }
     int32_t su = 0;
     std::memcpy(&su, aux + l.sealed_until_offset, sizeof(su));
-    if (su < strata::kernels::kSealSinkToks || su % strata::kernels::kSealBlockToks != 0 ||
-        (su != strata::kernels::kSealSinkToks && su > cells)) {
+    if (!seal4_sealed_until_valid(su, cells)) {
         error = "seal4 snapshot: sealed_until out of range";
         return false;
     }

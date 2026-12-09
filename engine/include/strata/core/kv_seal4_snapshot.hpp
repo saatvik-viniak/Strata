@@ -63,8 +63,15 @@ bool seal4_snapshot_layout(int64_t upto, int nkv, int hd, Seal4SnapLayout& out, 
 inline uint8_t* seal4_aux_base(strata::kernels::KvSeal4State& s) {
     return reinterpret_cast<uint8_t*>(s.k_sink);
 }
-inline const uint8_t* seal4_aux_base(const strata::kernels::KvSeal4State& s) {
-    return reinterpret_cast<const uint8_t*>(s.k_sink);
+inline uint8_t* seal4_aux_base(const strata::kernels::KvSeal4State& s) {
+    return const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(s.k_sink));   // (pools() hands out mutable parts)
+}
+
+// The sealed_until range rule on its own (for readers holding only the scalar, e.g. a segmented snapshot
+// part): a multiple of 16, at least the sink length, and within `cells` (or exactly the reset 128).
+inline bool seal4_sealed_until_valid(int32_t su, int64_t cells) {
+    return su >= strata::kernels::kSealSinkToks && su % strata::kernels::kSealBlockToks == 0 &&
+           (su == strata::kernels::kSealSinkToks || su <= cells);
 }
 
 // Reads sealed_until from an aux blob of layout `l` (n must be l.aux_bytes) and validates it against an

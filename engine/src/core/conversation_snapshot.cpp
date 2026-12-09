@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/kv_seal4_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -30,7 +31,9 @@ struct Layout {
 };
 
 bool valid_extent(const QsaState& st, int64_t upto, std::string& error) {
-    const int64_t page = strata::kernels::qsa_real_shapes().page_size;
+    // A seal state's page is its own 16-cell block (page_cells), never the global 4 (kv_seal4_snapshot.hpp).
+    const int64_t page = st.kv_seal ? (st.page_cells > 0 ? st.page_cells : kSeal4PageCells)
+                                    : strata::kernels::qsa_real_shapes().page_size;
     if (upto < 0 || upto > st.max_cells || upto > std::numeric_limits<int64_t>::max() - (page - 1)) {
         error = "conversation snapshot: invalid K/V extent";
         return false;
@@ -44,10 +47,16 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: hybrid K8V4 cannot be a ring and needs distinct format flags";
         return false;
     }
+    if (st.kv_seal && (st.kv_mode == 2 || st.kv_q4 || st.kv_int8 || st.kv_hybrid)) {
+        // (a seal ring state is INT8 by construction - layer.cpp forces it - so mode 2 here is a mixed state)
+        error = "conversation snapshot: seal4 cannot be a ring and needs distinct format flags";
+        return false;
+    }
     const auto s = strata::kernels::qsa_real_shapes();
     const bool int8_keys = st.kv_int8 || st.kv_hybrid;
     if (g.n_head_kv <= 0 || g.head_dim <= 0 || g.head_dim > INT32_MAX || g.idx_key_dim <= 0 ||
-        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64)) {
+        (st.kv_q4 && g.head_dim % 32) || (int8_keys && !st.kv_q4 && g.head_dim % 64) ||
+        (st.kv_seal && g.head_dim % 128)) {
         error = "conversation snapshot: invalid K/V geometry";
         return false;
     }
@@ -57,6 +66,20 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // Include the moving spare row, not only completed blocks. The checkpoint
     // restore reconstructs that row when rewinding to an earlier prefix.
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+    using conversation_detail::product;
+    if (st.kv_seal) {
+        // Format 68, page 16 (kv_seal4_snapshot.hpp): sealed blocks (cells/16 blocks per pool) in parts 0/1,
+        // the aux blob (sink/ring/sealed_until) in part 2, no scale parts, indexer rows as usual.
+        Seal4SnapLayout sl;
+        if (!seal4_snapshot_layout(upto, (int) g.n_head_kv, (int) g.head_dim, sl, error)) return false;
+        l = {kSeal4SnapshotFormat, sl.cells, pooled, kSeal4PageCells, sl.sealed_bytes, sl.aux_bytes, 0,
+             sl.sealed_bytes, 0};
+        if (!product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+            error = "conversation snapshot: K/V byte count overflow";
+            return false;
+        }
+        return true;
+    }
     // Format 3 identifies snapshot K8V4 only; never pass it to the block movers.  Rotated INT8 K/V (#293,
     // STRATA_KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
@@ -69,7 +92,6 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     const int fp8 = 0;
 #endif
     l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated + fp8, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
-    using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
@@ -92,6 +114,13 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
+    if (st.kv_seal)
+        // Sealed blocks: the pinned host mirror when streamed (the authoritative copy), else the VRAM pool.
+        // The aux blob (part 2) is always the VRAM carve: kv_seal4_assign_aux lays k_sink first, and the
+        // host mirror holds no sink/ring/sealed_until (layer.cpp) - transfer() carries it device-included.
+        return {host ? (void*) st.host.k_seal : (void*) st.seal.k_seal,
+                host ? (void*) st.host.v_seal : (void*) st.seal.v_seal,
+                (void*) seal4_aux_base(st.seal), nullptr, st.idx_pooled};
     if (st.kv_hybrid)
         return {host ? st.host.k_q : st.k_q, host ? st.host.v_q4 : st.v_q4, host ? st.host.k_scale : st.k_scale,
                 nullptr, st.idx_pooled};
@@ -123,6 +152,13 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         (st.kv_q4 ? !st.k_q4 || !st.v_q4 : st.kv_int8 ? !st.k_q || !st.v_q || !st.k_scale || !st.v_scale
                                                     : !st.k_pool || !st.v_pool))) {
         error = "conversation snapshot: invalid draft ring";
+        return false;
+    }
+    if (st.kv_seal && (!st.seal.k_sink || !st.seal.v_sink || !st.seal.k_ring || !st.seal.v_ring ||
+                       !st.seal.sealed_until || st.seal.bits != 4 ||
+                       (st.kv_mode == 0 && (!st.seal.k_seal || !st.seal.v_seal)) ||
+                       (st.kv_mode == 1 && (!st.host.k_seal || !st.host.v_seal)))) {
+        error = "conversation snapshot: invalid seal4 pools";
         return false;
     }
     return true;
@@ -450,10 +486,15 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
-                                  : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+        // Seal4 (format 68): whole_cells is 16-token granular (l.page_size), and the aux part (part 2,
+        // sink/ring/sealed_until) is never kept - it describes the newest token, so it is recopied whole.
+        const bool seal_aux = l.format == kSeal4SnapshotFormat && i == kSeal4AuxPart;
+        const size_t keep = seal_aux ? 0
+                                     : i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+                                              : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
-        if (fast_host && i < 4) {
+        // (the fast host path memcpys from pinned host pools; a seal aux part lives in VRAM, never there)
+        if (fast_host && i < 4 && !(l.format == kSeal4SnapshotFormat && i == kSeal4AuxPart)) {
             if (sizes[i] > keep && src[i] == nullptr) { error = "conversation snapshot: missing state buffer"; return false; }
             const bool trace = park_trace_on();
             const auto t1 = trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -560,6 +601,23 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+    if (l.format == kSeal4SnapshotFormat) {
+        // The aux blob's sealed_until must be in range for this extent before anything is written from it:
+        // a corrupt or foreign blob would otherwise seal attention past the tokens it restored.
+        Seal4SnapLayout sl;
+        if (!seal4_snapshot_layout(upto, (int) g.n_head_kv, (int) g.head_dim, sl, error)) return false;
+        int32_t su = 0;
+        const bool got = image.k_scale.visit(sl.sealed_until_offset, 4,
+                                             [&](const uint8_t* p, size_t n, size_t) {
+                                                 if (n != 4) return false;
+                                                 std::memcpy(&su, p, 4);
+                                                 return true;
+                                             });
+        if (!got || !seal4_sealed_until_valid(su, l.cells)) {
+            error = "conversation snapshot: seal4 sealed_until out of range";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -602,9 +660,10 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
         mf.n_blocks != mt.n_blocks || mf.n_slots <= 0 || !mf.page_table || !mt.page_table || !mf.slot_block ||
         !mt.slot_block || !mf.slot_stamp || !mt.slot_stamp || !mf.slot_ref || !mt.slot_ref || !mf.ctl || !mt.ctl)
         return true;
-    const auto s = strata::kernels::qsa_real_shapes();
+    // The slots' pages in this state's own granule (16 cells for seal4, the global 4 otherwise).
+    const int64_t page = from.page_cells > 0 ? from.page_cells : strata::kernels::qsa_real_shapes().page_size;
     Layout lr{};
-    if (!layout(from, g, from.n_slots * s.page_size, false, lr, error)) return false;   // the slots' pages: n_slots pages a pool
+    if (!layout(from, g, from.n_slots * page, false, lr, error)) return false;   // the slots' pages: n_slots pages a pool
     const auto src = pools(from, true);
     const auto dst = pools(to, true);
     const std::array<size_t,4> sizes = {lr.data, lr.value_data, lr.scales, lr.value_scales};
@@ -687,6 +746,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
+            if (st.kv_seal && i == kSeal4AuxPart) continue;   // (the aux blob is VRAM-resident; transfer below)
             if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                     host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
@@ -697,6 +757,10 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
+        if (st.kv_seal && !src[kSeal4AuxPart]->visit(0, src[kSeal4AuxPart]->size(),
+                [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[kSeal4AuxPart]) + at, p, n, error);
+                })) return false;
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
@@ -722,17 +786,40 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    // Seal4: the copied aux blob carries the IMAGE's sealed_until (validated against the captured extent);
+    // the restored prefix's boundary is upto's last whole block - rewrite it after the copies (below), so
+    // blocks at/after the boundary re-seal from the restored ring instead of exposing the image's tail.
+    Seal4SnapLayout seal_sl{};
+    int32_t seal_src_su = 0;
+    if (st.kv_seal) {
+        if (!seal4_snapshot_layout(captured, (int) g.n_head_kv, (int) g.head_dim, seal_sl, error)) return false;
+        const bool got = image.k_scale.visit(seal_sl.sealed_until_offset, 4,
+                                             [&](const uint8_t* p, size_t n, size_t) {
+                                                 if (n != 4) return false;
+                                                 std::memcpy(&seal_src_su, p, 4);
+                                                 return true;
+                                             });
+        if (!got) { error = "conversation snapshot: seal4 sealed_until out of range"; return false; }
+    }
+    auto patch_seal_su = [&]() -> bool {
+        if (!st.kv_seal) return true;
+        const int32_t want = seal4_prefix_sealed_until(seal_src_su, upto);
+        if (want == seal_src_su) return true;   // (the blob already carries it)
+        return transfer(seal4_aux_base(st.seal) + seal_sl.sealed_until_offset, &want, 4, error);
+    };
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
             if (!transfer(dst[i], static_cast<const uint8_t*>(slot->p) + off[i], sizes[i], error)) return false;
+        if (!patch_seal_su()) return false;
         return refresh_residency(st, g, upto, error);
     }
     if (park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
+            if (st.kv_seal && i == kSeal4AuxPart) continue;   // (VRAM-resident aux; transfer below)
             if (sizes[i] > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
             if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                     host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
@@ -743,12 +830,18 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
         if (!src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
+        if (st.kv_seal && !src[kSeal4AuxPart]->visit(0, sizes[kSeal4AuxPart],
+                [&](const uint8_t* p, size_t n, size_t at) {
+                    return transfer(static_cast<uint8_t*>(dst[kSeal4AuxPart]) + at, p, n, error);
+                })) return false;
+        if (!patch_seal_su()) return false;
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, sizes[i], [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+    if (!patch_seal_su()) return false;
     return refresh_residency(st, g, upto, error);
 }
 
@@ -857,6 +950,13 @@ bool conversation_kv_swap_prepare(ConversationSwapPlan& plan, SavedConversation&
         const bool index = j < main_layers;
         const QsaState& st = index ? ss.qsa_states[(size_t) ss.qsa_ord0 + j] : *draft;
         ConversationKv& image = incoming.kv[j];
+        if (index && st.kv_seal) {
+            // The exchange swaps host-mapped segments in place; a seal layer's aux blob (sink/ring/
+            // sealed_until) lives only in its VRAM carve, outside that allocation. Park/restore instead
+            // (the caller falls back on this refusal, as for every unsupported host layout above).
+            error = "conversation swap: seal4 aux is not host-mapped; use park/restore";
+            return false;
+        }
         Layout a{}, b{};
         if ((index && st.kv_mode != 1) || (!index && st.kv_mode != 1 && st.kv_mode != 2) ||
             image.dev_tag || image.pending || !st.host_cpu_base || !st.host_device_base || !st.host_allocation_bytes ||
