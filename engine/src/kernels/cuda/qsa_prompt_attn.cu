@@ -11,6 +11,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_seal4.hpp"   // SealBlock4 layout + sink/ring sizes for the Volta mode-5 dequantizer below
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1521,9 +1522,10 @@ __device__ __forceinline__ void mma884(float* c, uint32_t a0, uint32_t a1, uint3
 
 template <int KV_MODE>
 struct Smem70 {
-    using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
+    // Mode 5 (seal4, Volta only): K and V both stage as dequantized FP16 rows, exactly like mode 0's rows.
+    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
-    static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;
+    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5) ? HD + 8 : HD + 16;
     static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
     __half qh[16][QS];
     __half ql[16][QS];
@@ -1542,6 +1544,88 @@ struct Smem70 {
     long long row[2][CH];        // double-buffered pool rows: the next chunk's lookups hide under p.v
 };
 
+// ---- seal4 mode 5 staging helpers (Volta prompt kernel): mirror of kv_seal4.cu's decode
+// (decode_seal_lane4 + warp_fwht128 + seal_sign, BITS=4, hd=256). Keep the constants in sync with
+// engine/src/kernels/cuda/kv_seal4.cu; the codec math itself is not duplicated anywhere else.
+__device__ __forceinline__ float seal5_sign(int d) {
+    return (((static_cast<uint32_t>(d) * 0x9E3779B1u) >> 7) & 1u) ? -1.0f : 1.0f;
+}
+__device__ __forceinline__ void seal5_fwht128(float v[4], int lane) {
+    { const float a = v[0], b = v[1]; v[0] = a + b; v[1] = a - b; }
+    { const float a = v[2], b = v[3]; v[2] = a + b; v[3] = a - b; }
+    { const float a = v[0], b = v[2]; v[0] = a + b; v[2] = a - b; }
+    { const float a = v[1], b = v[3]; v[1] = a + b; v[3] = a - b; }
+#pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        const bool hi = (lane & mask) != 0;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float o = __shfl_xor_sync(0xffffffffu, v[k], mask);
+            v[k] = hi ? (o - v[k]) : (v[k] + o);
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) v[k] *= 0.08838834764831845f;   // 1/sqrt(128), as warp_fwht128
+}
+// One warp writes lane's 4 dims of half `hf` of cell row `r` (S.row encoding: +cell+1 VRAM, -(cell+1) host
+// mirror, 0 invalid - see prompt_attn_v70_kernel's mode-5 row fill) into dst[0..3] as FP16, dequantized and
+// un-rotated into the prompt kernel's plain FP16 row layout. Sealed cells [128, su) decode their SealBlock4;
+// sink/ring cells copy the exact FP16 aux arrays.
+__device__ __forceinline__ void seal5_stage_half(const QsaAttnPools& p, long long r, int su, int n_kv_heads, int kvh,
+                                                 int hf, bool is_v, int lane, __half* dst) {
+    static constexpr float lloyd4[16] = {-2.7326f, -2.0690f, -1.6180f, -1.2562f, -0.9423f, -0.6568f, -0.3880f, -0.1284f,
+                                          0.1284f,  0.3880f,  0.6568f,  0.9423f,  1.2562f,  1.6180f,  2.0690f,  2.7326f};
+    // (the table above is written out in kv_seal4.cu as c_lloyd4; identical values by construction)
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (r != 0) {
+        const int cell = r > 0 ? (int) (r - 1) : (int) (-r - 1);
+        if (cell >= strata::kernels::kSealSinkToks && cell < su) {
+            const int blk16 = cell >> 4;
+            const uint8_t* pool = r > 0 ? (is_v ? p.v_seal : p.k_seal) : (is_v ? p.host_v_seal : p.host_k_seal);
+            const int blk = r > 0 ? p.page_table[blk16] : blk16;
+            if (pool != nullptr && blk >= 0) {
+                const SealBlock4* bp = reinterpret_cast<const SealBlock4*>(
+                    pool + (((size_t) blk * (size_t) n_kv_heads + (size_t) kvh) * 2 + (size_t) hf) * sizeof(SealBlock4));
+                const int sub = cell & 15;
+                const float ms = __half2float(__ushort_as_half(bp->mean_scale_f16));
+                const float st = __half2float(__ushort_as_half(bp->tok_std_f16[sub]));
+                const uint8_t m01 = bp->mean_q4[lane * 2 + 0], m23 = bp->mean_q4[lane * 2 + 1];
+                float mu[4] = {(float) (m01 & 0x0Fu) - 7.5f, (float) (m01 >> 4) - 7.5f,
+                               (float) (m23 & 0x0Fu) - 7.5f, (float) (m23 >> 4) - 7.5f};
+                const uint8_t b01 = bp->codes[sub * 64 + lane * 2 + 0], b23 = bp->codes[sub * 64 + lane * 2 + 1];
+                v[0] = fmaf(st, lloyd4[b01 & 0x0Fu], mu[0] * ms);
+                v[1] = fmaf(st, lloyd4[b01 >> 4], mu[1] * ms);
+                v[2] = fmaf(st, lloyd4[b23 & 0x0Fu], mu[2] * ms);
+                v[3] = fmaf(st, lloyd4[b23 >> 4], mu[3] * ms);
+                seal5_fwht128(v, lane);   // un-rotate: H then the sign diagonal (kv_seal4.cu's attn epilogue)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) v[k] *= seal5_sign(lane * 4 + k);
+            }
+        } else {
+            const bool sink = cell < strata::kernels::kSealSinkToks;
+            const uint16_t* aux = is_v ? (sink ? p.seal_v_sink : p.seal_v_ring) : (sink ? p.seal_k_sink : p.seal_k_ring);
+            if (aux != nullptr) {
+                const uint16_t* src = aux + ((size_t) (sink ? cell : (cell & (strata::kernels::kSealRingToks - 1))) *
+                                                 (size_t) n_kv_heads + (size_t) kvh) * HD + hf * 128 + lane * 4;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) v[k] = __half2float(__ushort_as_half(src[k]));
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < 4; ++k) dst[k] = __float2half_rn(v[k]);
+}
+
+// Mode-5 S.row encoding of a selected cell: +cell+1 reads VRAM (a resident sealed block, or the exact
+// sink/ring aux), -(cell+1) reads the device-mapped host mirror (a sealed block the streamed resolve did
+// not bring in), 0 is invalid. One load per block: page_table is stable for the kernel's duration.
+__device__ __forceinline__ long long seal5_row(const QsaAttnPools& p, int cell, int su) {
+    if (cell < 0) return 0;
+    if (cell < kSealSinkToks || cell >= su) return (long long) cell + 1;
+    if (p.page_table[cell >> 4] >= 0) return (long long) cell + 1;
+    return p.host_k_seal != nullptr ? -(long long) cell - 1 : 0;
+}
+
 template <int KV_MODE>
 __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                   const int32_t* __restrict__ ids,
@@ -1558,6 +1642,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     ids += (size_t) qi * cap;
     const int n = __ldg(steps + (size_t) qi * kStepCount + kStepWidth);
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int seal_su = (KV_MODE == 5 && p.seal_sealed_until != nullptr) ? *p.seal_sealed_until : 0;   // mode 5: one load, uniform
     const int qp = (lane >> 2) & 3, jj = (lane & 3) + 4 * (lane >> 4);   // quad-pair, thread within it
     const int crow = (lane & 1) + 4 * (lane >> 4);                        // C row of register 0 (+2 per register pair)
     const int ccol = lane & 2;                                           // C column of register 0 (+4 per half, +1 per reg)
@@ -1599,8 +1684,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         long long r = -1;
         if (t < min(CH, n)) {
             const int cell = ids[t];
-            const long long page = (long long) p.page_table[cell / page_size];
-            if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            if constexpr (KV_MODE == 5) r = seal5_row(p, cell, seal_su);
+            else {
+                const long long page = (long long) p.page_table[cell / page_size];
+                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            }
         }
         S.row[0][t] = r;
     }
@@ -1608,8 +1696,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         const int nh = min(CH, n - c0);
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
-        // and their scales
-        {
+        // and their scales. Mode 5 (seal4) dequantizes K into smem here instead (see seal5_stage_half).
+        if constexpr (KV_MODE == 5) {
+            for (int idx = warp; idx < CH * 2; idx += THREADS / 32)
+                seal5_stage_half(p, S.row[rbuf][idx >> 1], seal_su, n_kv_heads, kvh, idx & 1, false, lane,
+                                 &S.k[idx >> 1][(idx & 1) * 128 + lane * 4]);
+            for (int i = t; i < CH * 4; i += THREADS) { S.ks[i / 4][i % 4] = 1.0f; S.vs[i / 4][i % 4] = 1.0f; }
+        } else {
             constexpr int KPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::KElem) / 16;   // per K row
             constexpr int KPT = (CH * KPIECES + THREADS - 1) / THREADS;
             static_assert((CH * KPIECES) % THREADS == 0, "the staging pieces divide evenly");
@@ -1668,7 +1761,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             for (int ks = 0; ks < 16; ++ks) {
                 const int d0 = warp * 64 + ks * 4;
                 uint32_t b0, b1;
-                if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes, exact in FP16
+                if constexpr (KV_MODE == 1 || KV_MODE == 3) {   // modes 1 and 3: the K side is INT8 codes, exact in FP16 (mode 5's K is FP16 dequantized seal)
                     const uint32_t raw = *reinterpret_cast<const uint32_t*>(&S.k[cell_b][d0]);
                     b0 = i8x2_to_h2(raw & 0xffffu);
                     b1 = i8x2_to_h2(raw >> 16);
@@ -1729,7 +1822,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             }
         }
         // #5523: scores are finished (syncthreads above) — now gather V into the shared K/V union before p.v.
-        if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
+        if constexpr (KV_MODE == 5) {   // V: dequantize the cell's seal block straight into the fp16 V row (as K above)
+            for (int idx = warp; idx < CH * 2; idx += THREADS / 32)
+                seal5_stage_half(p, S.row[rbuf][idx >> 1], seal_su, n_kv_heads, kvh, idx & 1, true, lane,
+                                 &S.v[idx >> 1][(idx & 1) * 128 + lane * 4]);
+        } else if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
             constexpr int BLKS = HD / QK4_0;
             constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
             for (int i = t; i < CH * BLKS; i += THREADS) {
@@ -1846,8 +1943,11 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             const int idx = c0 + CH + t;
             if (idx < n) {
                 const int cell = ids[idx];
-                const long long page = (long long) p.page_table[cell / page_size];
-                if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                if constexpr (KV_MODE == 5) r = seal5_row(p, cell, seal_su);
+                else {
+                    const long long page = (long long) p.page_table[cell / page_size];
+                    if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
             }
             S.row[rbuf ^ 1][t] = r;
         }
@@ -2553,6 +2653,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.k_seal != nullptr) {   // Seal4 (--kv seal4): Volta mode 5 dequantizes K/V into smem (kv_seal4.hpp);
+                                     // other arches have no seal prompt kernel yet, so the caller keeps its fallback
+        if (!pools.v_seal || !pools.seal_sealed_until || !pools.seal_k_sink || !pools.seal_v_sink ||
+            !pools.seal_k_ring || !pools.seal_v_ring)
+            return false;
+        if (!volta) return false;
+        return launch70<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");
