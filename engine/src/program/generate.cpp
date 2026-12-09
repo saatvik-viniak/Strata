@@ -5251,16 +5251,33 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     strata::core::qsa_set_kv_seal(o.kv == "seal4");    // Seal4: 16-token blocks, 568 B/cell (kv_seal4.hpp)
     if (o.kv == "seal4") {
-        // S4 loud-failure gate (2026-12-09): the codec kernels, pool carve (568 B/cell + sink/ring aux),
-        // 16-cell streaming runs and MTP-ring exclusion are in, but the core READERS are not wired yet:
-        // prompt attention (prefill.cpp), decode/verify/batch attention with residency indirection
-        // (layer.cpp/verify.cpp), append sealing on committed rows, and conversation snapshot/park/
-        // slot-copy for the seal arrays + sealed_until. Serving now would silently produce wrong
-        // attention, so refuse until those land (steps 5-7 of the S4 spec). seal2 stays rejected above.
-        std::fprintf(stderr, "strata generate: --kv seal4: codec and KV pools are implemented (568 B/cell) but the core "
-                             "attention/snapshot readers are not wired yet (S4 steps 5-7 pending) - refusing to serve "
-                             "rather than produce wrong attention. Use k8v4 or q4_0 for now.\n");
-        return 2;
+        // S8a gate (2026-12-09): append (decode/verify/prefill), streamed residency and the decode, batch and
+        // Volta prompt attention readers are wired, so seal4 serves - EXCEPT the conversation snapshot /
+        // park / slot-copy family (S4 step 7), which S8b is still implementing on another tree. Those paths
+        // would silently mis-copy the seal arrays + sealed_until, so they stay refused with a precise message
+        // until S8b's merge removes this block. seal2 stays rejected above.
+        const auto env1 = [](const char* n) { const char* v = std::getenv(n); return v != nullptr && v[0] == '1'; };
+        const char* scd = std::getenv("STRATA_SLOT_COPY_DIRECT");
+        const bool slot_copy = !(scd != nullptr && scd[0] == '0');   // default on (arch_defaults.cpp)
+        const bool cache = o.conversation_cache_mib > 0 || (o.serve && o.conversation_cache_mib != 0);
+        const bool snapshot_family = env1("STRATA_SLOT_COPY_BATCHSYNC") || env1("STRATA_SLOT_CKPT_MOVE") ||
+                                     env1("STRATA_SLOT_CKPT_KV_DIRECT") || env1("STRATA_CKPT_POOL") ||
+                                     env1("STRATA_PARK_ASYNC") || env1("STRATA_SLOT_READ");
+        if (cache || slot_copy || snapshot_family || o.kv_grow) {
+            std::fprintf(stderr, "strata generate: --kv seal4: refused while %s%s%s%s is enabled - the seal4 "
+                                 "conversation snapshot/park/slot-copy path is S8b's pending work (campaign "
+                                 "qwen4-35b-16x256k-seal4), and serving with it would corrupt the seal arrays "
+                                 "and sealed_until. Disable the conversation cache (--conversation-cache-mib 0), "
+                                 "slot copy (STRATA_SLOT_COPY_DIRECT=0) and the checkpoint/park envs, or use "
+                                 "k8v4/q4_0.\n",
+                         cache ? "the conversation cache" : "",
+                         (cache && (slot_copy || snapshot_family)) ? " + " : "",
+                         slot_copy ? "slot copy" : (snapshot_family ? "the snapshot/park/checkpoint envs" : ""),
+                         o.kv_grow ? " + --kv-grow (the elastic K/V has no seal layout)" : "");
+            return 2;
+        }
+        std::fprintf(stderr, "strata generate: --kv seal4: serving without the conversation snapshot/park/"
+                             "slot-copy family (S8b pending; those stay refused above)\n");
     }
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");

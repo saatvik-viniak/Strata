@@ -341,9 +341,8 @@ bool qsa_kv_q4();
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
 /// Seal4 (`--kv seal4`): 16-token blocks, 568 B/cell K+V, fp16 sink (128) + ring (256) tail. Main layers
-/// only; the MTP ring stays INT8. NOTE (S4, 2026-12-09): pool carve + streaming runs are in, but the core
-/// prompt/decode attention readers and snapshot paths are not wired yet - generate.cpp refuses to serve
-/// with seal4 until they are, rather than producing wrong attention.
+/// only; the MTP ring stays INT8. Append/attention/streaming readers are wired (S8a); the conversation
+/// snapshot/park/slot-copy family is not (S8b) - generate.cpp refuses seal4 while that family is enabled.
 void qsa_set_kv_seal(bool enabled);
 bool qsa_kv_seal();
 /// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid / kKvSeal4).
