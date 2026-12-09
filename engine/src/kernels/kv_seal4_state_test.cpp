@@ -60,21 +60,16 @@ struct Model {
         for (int kvh = 0; kvh < NKV; ++kvh)
             for (int hf = 0; hf < NHALF; ++hf) {
                 float in[16][128];
-                for (int t = 0; t < 16; ++t) {
-                    const float* srcK = &histK[((size_t) (blk * 16 + t) * NKV + kvh) * HD + hf * 128];
-                    const float* srcV = &histV[((size_t) (blk * 16 + t) * NKV + kvh) * HD + hf * 128];
-                    std::memcpy(in[t], srcK, sizeof(in[t]));
-                    SealBlock4 b{};
-                    (void) srcV;
-                    // encode K half here; V half below with the same loop body via a lambda-free second pass
-                    kv_seal4_ref_encode(in, b);
-                    blkK[(blk * NKV + kvh) * NHALF + hf] = b;
-                    for (int t2 = 0; t2 < 16; ++t2)
-                        std::memcpy(in[t2], &histV[((size_t) (blk * 16 + t2) * NKV + kvh) * HD + hf * 128], sizeof(in[t2]));
-                    SealBlock4 bv{};
-                    kv_seal4_ref_encode(in, bv);
-                    blkV[(blk * NKV + kvh) * NHALF + hf] = bv;
-                }
+                SealBlock4 b{};
+                for (int t = 0; t < 16; ++t)
+                    std::memcpy(in[t], &histK[((size_t) (blk * 16 + t) * NKV + kvh) * HD + hf * 128], sizeof(in[t]));
+                kv_seal4_ref_encode(in, b);
+                blkK[(blk * NKV + kvh) * NHALF + hf] = b;
+                for (int t = 0; t < 16; ++t)
+                    std::memcpy(in[t], &histV[((size_t) (blk * 16 + t) * NKV + kvh) * HD + hf * 128], sizeof(in[t]));
+                SealBlock4 bv{};
+                kv_seal4_ref_encode(in, bv);
+                blkV[(blk * NKV + kvh) * NHALF + hf] = bv;
             }
     }
     // One host append, device order: rewind, sink, seal [blk_begin, target) skipping sealed, ring tail.
