@@ -1269,9 +1269,13 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
-                 "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
-                 "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM and the whole K/V\n"
+                 "                       in pinned RAM; the freed VRAM goes to expert slots. 0 (default): all of\n"
+                 "                       it in VRAM. A context of N cells or fewer is not streamed. The streamed\n"
+                 "                       floor is qsa_kv_resident_min() (4096 by default, STRATA_KV_RESIDENT_MIN\n"
+                 "                       overrides); values below the verify-window minimum are clamped up with\n"
+                 "                       a warning (STRATA_KV_ALLOW_SMALL_WINDOW=1 keeps them, at resolve-\n"
+                 "                       overflow risk)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
@@ -5246,6 +5250,31 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;
     }
+    if (o.kv_resident > 0) {
+        // The streamed window must hold every row's selection of one verify window at once: resolve_body
+        // (kv_stream.cu) places misses into n_slots slots and a block that does not fit stays unplaced
+        // (page_table -1), which attention then reads as a wild slot.  verify.cpp already mirrors this
+        // bound per slot (ntok * max_pages_per_q) and falls back when it is not met; at startup we clamp
+        // instead of discovering it mid-decode.  8 rows = kVerifyMaxT's narrow window (solo verify);
+        // batch slots resolve at most 2 rows each, so this is the conservative floor for both.
+        const int64_t kv_floor = strata::core::qsa_kv_resident_verify_min(strata::core::kCompiledGeometry, 8);
+        if (o.kv_resident < kv_floor) {
+            const char* allow = std::getenv("STRATA_KV_ALLOW_SMALL_WINDOW");
+            if (allow != nullptr && allow[0] == '1') {
+                std::fprintf(stderr, "strata generate: WARNING: --kv-resident %lld is below the safe streamed-\n"
+                                     "window minimum %lld (STRATA_KV_ALLOW_SMALL_WINDOW=1: keeping it; a resolve\n"
+                                     "whose misses exceed the window leaves blocks unplaced)\n",
+                             (long long) o.kv_resident, (long long) kv_floor);
+            } else {
+                std::fprintf(stderr, "strata generate: --kv-resident %lld is below the safe streamed-window "
+                                     "minimum %lld cells (one 8-row verify window's selections in whole blocks);\n"
+                                     "strata generate: using %lld (STRATA_KV_ALLOW_SMALL_WINDOW=1 keeps smaller "
+                                     "windows for probing)\n",
+                             (long long) o.kv_resident, (long long) kv_floor, (long long) kv_floor);
+                o.kv_resident = kv_floor;
+            }
+        }
+    }
     strata::core::qsa_set_kv_resident(o.kv_resident);
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
@@ -8460,17 +8489,58 @@ int main(int argc, char** argv) {
             }
         }
         uint64_t bytes0 = 0;
+        // STRATA_SLOT_SHARED_ROPE=1: one RoPE cos/sin table per device (max_cells x n_rot/2 x 2 floats,
+        // 64 MiB at 262K), owned by that stage's main session and borrowed by every batch slot session.
+        // The table is built once at the owner's session_init and only read afterwards, so sharing is
+        // bit-exact; session_zero never touches it, and the slot-copy / snapshot paths copy K/V pools
+        // only (no path writes or frees a borrowed table -- session_release frees owns_rope states only).
+        const bool slot_shared_rope = [] {
+            const char* e = std::getenv("STRATA_SLOT_SHARED_ROPE");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
+        const bool slot_vram_report = [] {
+            const char* e = std::getenv("STRATA_SLOT_VRAM_REPORT");
+            return e != nullptr && e[0] == '1' && e[1] == '\0';
+        }();
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
             const int64_t hi = k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le;
             const strata::core::OnDevice on_k(dev);
-            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi);
+            // The stage's main session owns this device's RoPE table (same max_context, same geometry).
+            const strata::core::QsaState* rope_src = nullptr;
+            if (slot_shared_rope) {
+                const strata::core::SessionState& ms = k == 0 ? ss : stages[k - 1]->ss;
+                if (ms.qsa_states != nullptr && ms.qsa_states[ms.qsa_primary()].cos_tab != nullptr &&
+                    ms.qsa_states[ms.qsa_primary()].sin_tab != nullptr)
+                    rope_src = &ms.qsa_states[ms.qsa_primary()];
+                if (rope_src == nullptr)
+                    std::fprintf(stderr, "strata generate: STRATA_SLOT_SHARED_ROPE=1 but CUDA%d's main session has "
+                                         "no RoPE table to share; slot sessions keep private tables\n", dev);
+            }
+            const uint64_t bytes = strata::core::session_bytes(g, o.max_context, K, lo, hi, rope_src != nullptr);
+            if (slot_vram_report) {
+                const auto bd = strata::core::session_bytes_breakdown(g, o.max_context, K, lo, hi, rope_src != nullptr);
+                auto mib = [](uint64_t v) { return (double) v / 1048576.0; };
+                std::fprintf(stderr,
+                             "strata generate: slot VRAM report (STRATA_SLOT_VRAM_REPORT): CUDA%d layers [%lld,%lld) "
+                             "qsa=%lld gdn=%lld, per slot session (MiB): gdn_buffers=%.2f gdn_state=%.2f "
+                             "rope_table=%.2f qsa_states(no rope, x%lld)=%.2f qsa_buffers=%.2f moe_buffers=%.2f "
+                             "block_buffers=%.2f ple_hist=%.2f slack=%.2f TOTAL=%.2f MiB (%.3f GiB)%s; "
+                             "x%d slots = %.2f GiB on CUDA%d before the expert cache (which is sized after this, "
+                             "from the free VRAM this leaves)\n",
+                             dev, (long long) lo, (long long) hi, (long long) bd.q_n, (long long) bd.gdn_n,
+                             mib(bd.gdn_buffers), mib(bd.gdn_state), mib(bd.qsa_rope), (long long) bd.q_n,
+                             mib(bd.qsa_states), mib(bd.qsa_buffers), mib(bd.moe_buffers), mib(bd.block_buffers),
+                             mib(bd.ple_hist), mib(bd.slack), mib(bd.total), (double) bd.total / 1073741824.0,
+                             rope_src != nullptr ? " [rope shared with the stage's main session]" : "", fit,
+                             (double) bd.total * fit / 1073741824.0, dev);
+            }
             if (k == 0) bytes0 = bytes;
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, rope_src) == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
