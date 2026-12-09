@@ -120,7 +120,9 @@ int main() {
         ck(cudaMemcpy(dIds, ids.data(), ids.size() * 4, cudaMemcpyDefault), "h2d ids");
     }
     int32_t* dStep = dalloc<int32_t>(k::kStepCount);
-    float* dScratch = dalloc<float>((size_t) NH * 8 * (HD + 2) + 64);
+    // Sized for the dispatch's 32-split upper bound at N=1 (kv_seal4.hpp contract); the old 8-split
+    // allocation was already undersized vs the 16-split dispatch (S9).
+    float* dScratch = dalloc<float>((size_t) NH * 32 * (HD + 2) + 64);
     float* dOut = dalloc<float>((size_t) NH * HD);
     float* dOut2 = dalloc<float>((size_t) NH * HD);
 

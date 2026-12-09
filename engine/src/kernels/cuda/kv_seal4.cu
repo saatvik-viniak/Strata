@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 #if !defined(STRATA_USE_HIP)
 #include <cuda_fp16.h>
@@ -329,7 +330,15 @@ __global__ void k_seal_append_dev_write(uint16_t* __restrict__ k_sink, uint16_t*
                                         uint16_t* __restrict__ hk_sink, uint16_t* __restrict__ hv_sink,
                                         uint16_t* __restrict__ hk_ring, uint16_t* __restrict__ hv_ring,
                                         const float* __restrict__ k, const float* __restrict__ v,
-                                        int n, const int32_t* __restrict__ steps, int step_stride, int nkv, int hd) {
+                                        int n, const int32_t* __restrict__ steps, int step_stride, int nkv, int hd,
+                                        int32_t* sealed_until) {
+    // S9: the rewind fused in (was its own 1-thread launch per append; the encoder kernel that reads
+    // sealed_until launches after this one on the same stream, so the lower is visible in time).
+    if (sealed_until && threadIdx.x == 0 && blockIdx.x == 0) {
+        const int pos0 = steps[kStepPos];
+        const int reset = max(kSealSinkToks, pos0 & ~(kSealBlockToks - 1));
+        if (reset < *sealed_until) *sealed_until = reset;
+    }
     const size_t w = static_cast<size_t>(nkv) * hd;
     const size_t total = static_cast<size_t>(n) * w;
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -616,12 +625,16 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
         l = l * alpha + p;
         m = m_new;
 
+        // alpha is warp-uniform (dot is warp-reduced); when this token does not raise the max the
+        // rescale is exactly 1.0f and the 16 multiplies are dead (the common case once m settles).
+        if (alpha != 1.0f) {
 #pragma unroll
-        for (int hf = 0; hf < 2; ++hf) {
+            for (int hf = 0; hf < 2; ++hf) {
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                acc_u[hf][k] *= alpha;
-                acc_s[hf][k] *= alpha;
+                for (int k = 0; k < 4; ++k) {
+                    acc_u[hf][k] *= alpha;
+                    acc_s[hf][k] *= alpha;
+                }
             }
         }
 
@@ -703,6 +716,220 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
         }
         for (int d = tid; d < HD; d += 128) {
             dst[2 + d] = sm_acc[0][d] * w0 + sm_acc[1][d] * w1 + sm_acc[2][d] * w2 + sm_acc[3][d] * w3;
+        }
+    }
+}
+
+// GQA-grouped twin of k_seal_attn_256: one CTA serves G query heads that share one kv head, so each
+// sealed K/V block is decoded ONCE per warp and dotted/accumulated against all G heads (the per-head
+// kernel re-decodes the same block group times - at NH=16/NKV=2 that is 8x redundant dequant+loads).
+// Accumulation is single-space: unsealed (sink/ring) V is sign+FWHT-rotated into the sealed space on
+// the fly (linearity; FWHT is an involution, sign^2=1), so out = sign * FWHT(acc) at the end, exactly
+// the per-head kernel's acc_u + sign*FWHT(acc_s). Same grid/scratchmerge contract otherwise.
+// Grid: (nkv * (group/G) * (SPLIT ? n_splits : 1), N). hs decodes as ((kvh, sg), sp).
+template <int BITS, bool SPLIT, int G>
+__global__ void __launch_bounds__(128)
+k_seal_attn_256_gqa(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ v_seal,
+                    const uint8_t* __restrict__ host_k_seal, const uint8_t* __restrict__ host_v_seal,
+                    const int32_t* __restrict__ page_table,
+                    const uint16_t* __restrict__ k_sink, const uint16_t* __restrict__ v_sink,
+                    const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
+                    const int32_t* __restrict__ sealed_until,
+                    const float* __restrict__ q_all, const int32_t* __restrict__ sel_ids,
+                    const int32_t* __restrict__ steps, int step_stride, int cap,
+                    int nh, int nkv, int n_splits, float* __restrict__ scratch, float* __restrict__ out) {
+    constexpr int HD = 256;
+    const int t = static_cast<int>(blockIdx.y);
+    const int hs = static_cast<int>(blockIdx.x);
+    const int group = nh / nkv;
+    const int subg = group / G;
+    int tmp = hs;
+    const int sp = SPLIT ? (tmp % n_splits) : 0;
+    if (SPLIT) tmp /= n_splits;
+    const int sg = tmp % subg;
+    const int kvh = tmp / subg;
+    const int h0 = kvh * group + sg * G;
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    const int n_kv  = steps[t * step_stride + kStepNKv];
+    const int width = steps[t * step_stride + kStepWidth];
+    const int su    = *sealed_until;
+    const int32_t* ids = sel_ids + static_cast<size_t>(t) * cap;
+
+    // Rotated q per head in the group, once per warp (unrotated q is reloaded on the rare unsealed tokens).
+    float qr[G][2][4];
+#pragma unroll
+    for (int gi = 0; gi < G; ++gi) {
+        const float* q_ptr = q_all + (static_cast<size_t>(t) * nh + (h0 + gi)) * HD;
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            const float4 f4 = *reinterpret_cast<const float4*>(q_ptr + hf * 128 + lane * 4);
+            float qq[4] = {f4.x, f4.y, f4.z, f4.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) qr[gi][hf][k] = qq[k] * seal_sign(lane * 4 + k);
+            warp_fwht128(qr[gi][hf], lane);
+        }
+    }
+
+    float acc[G][2][4] = {};
+    float m[G];
+    float l[G];
+#pragma unroll
+    for (int gi = 0; gi < G; ++gi) { m[gi] = -1e30f; l[gi] = 0.0f; }
+
+    constexpr float kScale = 0.0625f;  // 1 / sqrt(256)
+    const size_t kv_stride = static_cast<size_t>(nkv) * HD;
+    constexpr size_t kBlkBytes = (BITS == 2) ? sizeof(SealBlock2) : sizeof(SealBlock4);
+
+    const int total_warps = (SPLIT ? n_splits : 1) * 4;
+    const int global_warp = sp * 4 + warp;
+
+    for (int idx = global_warp; idx < width; idx += total_warps) {
+        const int c = ids[idx];
+        if (c < 0 || c >= n_kv) continue;
+
+        const bool is_sink = (c < kSealSinkToks);
+        const bool is_sealed = (!is_sink && c < su);
+
+        // Residency indirection once per token (shared by the K and V decodes below).
+        const int blk16 = c >> 4;
+        const int slot = is_sealed ? (page_table ? page_table[blk16] : blk16) : -1;
+        const size_t blk_base = (static_cast<size_t>(slot >= 0 ? slot : blk16) * nkv + kvh) * 2;
+        const int sub = c & 15;
+
+        // K: decode (sealed) or gather (unsealed) once for the whole group.
+        float kr[2][4] = {};
+        if (is_sealed) {
+            const uint8_t* kpool = (slot >= 0) ? k_seal : host_k_seal;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+                if (kpool) decode_seal_lane4<BITS>(kpool + (blk_base + hf) * kBlkBytes, sub, lane, kr[hf]);
+        } else {
+            const uint16_t* ksrc = (is_sink ? k_sink : k_ring) +
+                                   static_cast<size_t>(is_sink ? c : (c & (kSealRingToks - 1))) * kv_stride + kvh * HD;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const uint16_t* p = ksrc + hf * 128 + lane * 4;
+                kr[hf][0] = f16_bits_to_f32(p[0]); kr[hf][1] = f16_bits_to_f32(p[1]);
+                kr[hf][2] = f16_bits_to_f32(p[2]); kr[hf][3] = f16_bits_to_f32(p[3]);
+            }
+        }
+
+        float pv[G];
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) {
+            float dot = 0.0f;
+            if (is_sealed) {
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf)
+                    dot += qr[gi][hf][0] * kr[hf][0] + qr[gi][hf][1] * kr[hf][1] +
+                           qr[gi][hf][2] * kr[hf][2] + qr[gi][hf][3] * kr[hf][3];
+            } else {
+                const float* q_ptr = q_all + (static_cast<size_t>(t) * nh + (h0 + gi)) * HD;
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const float4 f4 = *reinterpret_cast<const float4*>(q_ptr + hf * 128 + lane * 4);
+                    dot += f4.x * kr[hf][0] + f4.y * kr[hf][1] + f4.z * kr[hf][2] + f4.w * kr[hf][3];
+                }
+            }
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
+            dot *= kScale;
+
+            const float m_new = fmaxf(m[gi], dot);
+            const float alpha = (l[gi] > 0.0f) ? __expf(m[gi] - m_new) : 0.0f;
+            pv[gi] = __expf(dot - m_new);
+            l[gi] = l[gi] * alpha + pv[gi];
+            m[gi] = m_new;
+            if (alpha != 1.0f) {
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) acc[gi][hf][k] *= alpha;
+            }
+        }
+
+        // V: decode/gather once; unsealed values are rotated into sealed space (see header comment).
+        float vr[2][4] = {};
+        if (is_sealed) {
+            const uint8_t* vpool = (slot >= 0) ? v_seal : host_v_seal;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+                if (vpool) decode_seal_lane4<BITS>(vpool + (blk_base + hf) * kBlkBytes, sub, lane, vr[hf]);
+        } else {
+            const uint16_t* vsrc = (is_sink ? v_sink : v_ring) +
+                                   static_cast<size_t>(is_sink ? c : (c & (kSealRingToks - 1))) * kv_stride + kvh * HD;
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf) {
+                const uint16_t* p = vsrc + hf * 128 + lane * 4;
+                vr[hf][0] = f16_bits_to_f32(p[0]); vr[hf][1] = f16_bits_to_f32(p[1]);
+                vr[hf][2] = f16_bits_to_f32(p[2]); vr[hf][3] = f16_bits_to_f32(p[3]);
+#pragma unroll
+                for (int k = 0; k < 4; ++k) vr[hf][k] *= seal_sign(lane * 4 + k);
+                warp_fwht128(vr[hf], lane);
+            }
+        }
+
+#pragma unroll
+        for (int gi = 0; gi < G; ++gi) {
+#pragma unroll
+            for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+                for (int k = 0; k < 4; ++k) acc[gi][hf][k] = fmaf(pv[gi], vr[hf][k], acc[gi][hf][k]);
+        }
+    }
+
+    // Unrotate + sign once per head; then merge the 4 warps per head via shared memory.
+    __shared__ float sm_m[G][4];
+    __shared__ float sm_l[G][4];
+    __shared__ float sm_acc[G][4][HD];
+
+#pragma unroll
+    for (int gi = 0; gi < G; ++gi) {
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf) {
+            warp_fwht128(acc[gi][hf], lane);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) acc[gi][hf][k] *= seal_sign(lane * 4 + k);
+        }
+        if (lane == 0) { sm_m[gi][warp] = m[gi]; sm_l[gi][warp] = l[gi]; }
+#pragma unroll
+        for (int hf = 0; hf < 2; ++hf)
+#pragma unroll
+            for (int k = 0; k < 4; ++k) sm_acc[gi][warp][hf * 128 + lane * 4 + k] = acc[gi][hf][k];
+    }
+    __syncthreads();
+
+#pragma unroll
+    for (int gi = 0; gi < G; ++gi) {
+        const float m0 = sm_m[gi][0], m1 = sm_m[gi][1], m2 = sm_m[gi][2], m3 = sm_m[gi][3];
+        const float l0 = sm_l[gi][0], l1 = sm_l[gi][1], l2 = sm_l[gi][2], l3 = sm_l[gi][3];
+        const float gm = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+        const float w0 = (l0 > 0.0f) ? __expf(m0 - gm) : 0.0f;
+        const float w1 = (l1 > 0.0f) ? __expf(m1 - gm) : 0.0f;
+        const float w2 = (l2 > 0.0f) ? __expf(m2 - gm) : 0.0f;
+        const float w3 = (l3 > 0.0f) ? __expf(m3 - gm) : 0.0f;
+        const float gl = l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3;
+        const int h = h0 + gi;
+        if constexpr (!SPLIT) {
+            const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            float* o = out + (static_cast<size_t>(t) * nh + h) * HD;
+            for (int d = tid; d < HD; d += 128) {
+                const float val = sm_acc[gi][0][d] * w0 + sm_acc[gi][1][d] * w1 + sm_acc[gi][2][d] * w2 + sm_acc[gi][3][d] * w3;
+                o[d] = val * inv_l;
+            }
+        } else {
+            float* dst = scratch + ((static_cast<size_t>(t) * nh + h) * n_splits + sp) * (HD + 2);
+            if (tid == 0) {
+                dst[0] = gm;
+                dst[1] = gl;
+            }
+            for (int d = tid; d < HD; d += 128) {
+                dst[2 + d] = sm_acc[gi][0][d] * w0 + sm_acc[gi][1][d] * w1 + sm_acc[gi][2][d] * w2 + sm_acc[gi][3][d] * w3;
+            }
         }
     }
 }
@@ -820,12 +1047,12 @@ void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v,
     const cudaStream_t cs = (cudaStream_t) stream;
     // A rewrite behind the sealed boundary (checkpoint rewind / far rollback) re-opens sealing there
     // before the ring is overwritten; ordinary appends and <=16-token draft rollbacks are no-ops here
-    // because sealing lags 32 tokens behind anything still speculative.
-    kv_seal4_rewind_dev(st, steps, step_stride, stream);
+    // because sealing lags 32 tokens behind anything still speculative. The rewind itself is fused into
+    // the write kernel's thread 0 (S9; the encoder below reads sealed_until in a later kernel).
     const size_t total = static_cast<size_t>(n) * nkv * hd;
     k_seal_append_dev_write<<<static_cast<unsigned>((total + 255) / 256), 256, 0, cs>>>(
         st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.host_k_sink, st.host_v_sink, st.host_k_ring, st.host_v_ring,
-        k, v, n, steps, step_stride, nkv, hd);
+        k, v, n, steps, step_stride, nkv, hd, st.sealed_until);
     const dim3 grid(2u, static_cast<unsigned>(nkv * (hd / 128) * 2));
     if (st.bits == 2) {
         k_seal_encode_dev_step<2><<<grid, 512, 0, cs>>>(st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
@@ -835,36 +1062,92 @@ void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v,
     k_seal_advance_dev<<<1, 1, 0, cs>>>(st.sealed_until, steps, step_stride, n);
 }
 
+namespace {
+
+// One attention launch (grouped or per-head) + the split merge. G==1 selects k_seal_attn_256.
+template <int BITS, bool SPLIT, int G>
+void seal_attn_launch(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
+                      int cap, int N, int nh, int nkv, float* attn_scratch, float* out, cudaStream_t cs, int n_splits) {
+    const int units = (G == 1) ? nh : nkv * (nh / nkv / G);
+    const dim3 grid(static_cast<unsigned>(units * (SPLIT ? n_splits : 1)), static_cast<unsigned>(N));
+    if constexpr (G == 1) {
+        if constexpr (SPLIT) {
+            k_seal_attn_256<BITS, true><<<grid, 128, 0, cs>>>(
+                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+                q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
+        } else {
+            k_seal_attn_256<BITS, false><<<grid, 128, 0, cs>>>(
+                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+                q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
+        }
+    } else if constexpr (SPLIT) {
+        k_seal_attn_256_gqa<BITS, true, G><<<grid, 128, 0, cs>>>(
+            st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+            q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
+    } else {
+        k_seal_attn_256_gqa<BITS, false, G><<<grid, 128, 0, cs>>>(
+            st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+            q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
+    }
+    if constexpr (SPLIT) {
+        k_seal_attn_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(N)), 256, 0, cs>>>(
+            attn_scratch, nh, n_splits, out);
+    }
+}
+
+}  // namespace
+
 void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
                       int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, void* stream) {
     if (N <= 0 || hd != 256) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    // Tunables (S9 decode campaign): STRATA_SEAL4_GQA = query heads per CTA in the grouped kernel
+    // (0 = per-head kernel, unset = full GQA group up to 8); STRATA_SEAL4_SPLITS1 = splits at N=1
+    // (per-head kernel; the grouped kernel takes at least the block-target splits below);
+    // STRATA_SEAL4_BLOCKS = total-block target the grouped splits aim at (default 160).
+    static const int env_gqa = [] { const char* e = std::getenv("STRATA_SEAL4_GQA"); return e ? std::atoi(e) : -1; }();
+    static const int env_splits1 = [] { const char* e = std::getenv("STRATA_SEAL4_SPLITS1"); return e ? std::atoi(e) : -1; }();
+    static const int env_blocks = [] { const char* e = std::getenv("STRATA_SEAL4_BLOCKS"); return e ? std::atoi(e) : 160; }();
+
+    // Grouped launch when the geometry has a GQA group > 1 and the requested G divides it.
+    int G = 1;
+    if (nkv > 0 && nh % nkv == 0) {
+        const int group = nh / nkv;
+        const int want = (env_gqa < 0) ? std::min(group, 8) : env_gqa;
+        for (int cand = 8; cand >= 2; cand /= 2) {
+            if (cand <= want && group % cand == 0) { G = cand; break; }
+        }
+    }
+
     // Use split-K for small N (decode / small speculative windows) to saturate the SMs: Volta's 80 SMs
     // per card want more than upstream's 8 splits x 16 heads blocks at N=1 (measured S8a: 16 > 8).
-    const int n_splits = (N == 1) ? 16 : (N <= 4 ? 4 : 1);
-    if (n_splits > 1 && attn_scratch) {
-        const dim3 grid(static_cast<unsigned>(nh * n_splits), static_cast<unsigned>(N));
-        if (st.bits == 2) {
-            k_seal_attn_256<2, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
-                q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
-        } else {
-            k_seal_attn_256<4, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
-                q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
-        }
-        k_seal_attn_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(N)), 256, 0, (cudaStream_t) stream>>>(
-            attn_scratch, nh, n_splits, out);
+    // The grouped kernel has only nkv*(group/G) head-units, so its splits also aim at a total block
+    // target (~2 blocks/SM) instead of the per-head defaults.
+    int n_splits = (N == 1) ? std::min(32, std::max(1, env_splits1 > 0 ? env_splits1 : 16))
+                            : (N <= 4 ? 4 : (N <= 8 ? 2 : 1));
+    if (G > 1 && N <= 8) {
+        const int units = std::max(1, nkv * (nh / nkv / G));
+        const int want_blocks = env_blocks > 0 ? env_blocks : 160;
+        const int by_blocks = std::min(32, (want_blocks + units * N - 1) / (units * N));
+        if (by_blocks > n_splits) n_splits = by_blocks;
+    }
+    // Scratch budget: callers size the per-row scratch as ceil(cap/64) chunks of nh*(hd+2) floats
+    // (qsa_decode_attn_scratch_floats), so splits can never exceed the chunk count.
+    const int max_splits = std::max(1, (cap + 63) / 64);
+    if (n_splits > max_splits) n_splits = max_splits;
+    bool split = (n_splits > 1);
+    if (split && !attn_scratch) { n_splits = 1; split = false; }
+
+    if (st.bits == 2) {
+        if (G == 8)      { if (split) seal_attn_launch<2, true, 8>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<2, false, 8>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
+        else if (G == 4) { if (split) seal_attn_launch<2, true, 4>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<2, false, 4>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
+        else if (G == 2) { if (split) seal_attn_launch<2, true, 2>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<2, false, 2>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
+        else             { if (split) seal_attn_launch<2, true, 1>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<2, false, 1>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
     } else {
-        const dim3 grid(static_cast<unsigned>(nh), static_cast<unsigned>(N));
-        if (st.bits == 2) {
-            k_seal_attn_256<2, false><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
-                q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
-        } else {
-            k_seal_attn_256<4, false><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
-                q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
-        }
+        if (G == 8)      { if (split) seal_attn_launch<4, true, 8>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<4, false, 8>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
+        else if (G == 4) { if (split) seal_attn_launch<4, true, 4>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<4, false, 4>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
+        else if (G == 2) { if (split) seal_attn_launch<4, true, 2>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<4, false, 2>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
+        else             { if (split) seal_attn_launch<4, true, 1>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, n_splits); else seal_attn_launch<4, false, 1>(st, q, sel_ids, steps, step_stride, cap, N, nh, nkv, attn_scratch, out, cs, 1); }
     }
 }
 

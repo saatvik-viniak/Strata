@@ -126,8 +126,10 @@ void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v,
 // Scratch floats kv_seal4_attention needs for `N` query rows (0 when it runs unsplit, N > 4): the merge
 // layout is [N][nh][n_splits][hd+2]. Callers size (or assert against) their existing attention scratch with
 // this - the core scratch (qsa_decode_attn_scratch_floats per row) covers every N at hd=256, nh=16.
+// N=1 returns the 32-split upper bound: dispatch clamps splits to the cap-derived chunk budget, so
+// this is a safe sizing bound at any cap (callers may still size with the qsa formula directly).
 inline constexpr size_t kv_seal4_attn_scratch_floats(int N, int nh, int hd) {
-    const int splits = (N == 1) ? 16 : (N <= 4 ? 4 : 1);
+    const int splits = (N == 1) ? 32 : (N <= 4 ? 4 : 1);
     return splits > 1 ? (size_t) N * (size_t) nh * (size_t) splits * (size_t) (hd + 2) : (size_t) 0;
 }
 
