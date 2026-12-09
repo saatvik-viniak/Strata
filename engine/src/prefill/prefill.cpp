@@ -2680,7 +2680,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     if (ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {   // KV streaming: the staging pool's identity page table
         const auto& pq = ss.qsa_states[ss.qsa_primary()];
-        const int64_t pages = pq.kv_seal ? (pq.max_cells + s.page_size - 1) / s.page_size : pq.n_pages;   // seal stages FP16 at page 4
+        const int64_t pages = pq.kv_seal ? (pq.max_cells + 3) / 4 : pq.n_pages;   // seal stages FP16 at the 4-cell granule
         std::vector<int32_t> ident((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) ident[(size_t) i] = (int32_t) i;
         if (cudaMalloc((void**) &m.ident_table, ident.size() * 4) != cudaSuccess ||
