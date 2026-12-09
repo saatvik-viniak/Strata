@@ -1269,6 +1269,9 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv seal4           16-token SealBlock4 KV (FWHT-128 + 4-bit Lloyd-Max, 568 B/cell, kv_seal4.hpp);\n"
+                 "                       main layers only (MTP ring stays int8); streams with --kv-resident too.\n"
+                 "                       S4: codec + pools + streaming runs in; core attention/snapshot readers pending\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -5221,15 +5224,15 @@ int main(int argc, char** argv) {
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8" && o.kv != "seal4") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0, k8v4 or seal4 (seal2 is not accepted)\n");
         return 2;
     }
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "seal4") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4 or seal4 (seal2 is not accepted)\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
@@ -5242,6 +5245,19 @@ int main(int argc, char** argv) {
     if (kv_rot != nullptr && kv_rot[0] == '1' && o.kv == "int8")
         std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
+    strata::core::qsa_set_kv_seal(o.kv == "seal4");    // Seal4: 16-token blocks, 568 B/cell (kv_seal4.hpp)
+    if (o.kv == "seal4") {
+        // S4 loud-failure gate (2026-12-09): the codec kernels, pool carve (568 B/cell + sink/ring aux),
+        // 16-cell streaming runs and MTP-ring exclusion are in, but the core READERS are not wired yet:
+        // prompt attention (prefill.cpp), decode/verify/batch attention with residency indirection
+        // (layer.cpp/verify.cpp), append sealing on committed rows, and conversation snapshot/park/
+        // slot-copy for the seal arrays + sealed_until. Serving now would silently produce wrong
+        // attention, so refuse until those land (steps 5-7 of the S4 spec). seal2 stays rejected above.
+        std::fprintf(stderr, "strata generate: --kv seal4: codec and KV pools are implemented (568 B/cell) but the core "
+                             "attention/snapshot readers are not wired yet (S4 steps 5-7 pending) - refusing to serve "
+                             "rather than produce wrong attention. Use k8v4 or q4_0 for now.\n");
+        return 2;
+    }
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
         return 2;

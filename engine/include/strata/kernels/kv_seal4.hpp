@@ -16,12 +16,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#if defined(__CUDACC__) || defined(__HIPCC__)
-#include <cuda_runtime.h>
-#else
-struct cudaStream_st;
-using cudaStream_t = cudaStream_st*;
-#endif
 
 namespace strata::kernels {
 
@@ -90,19 +84,19 @@ struct KvSeal4State {
 void kv_seal4_assign_aux(KvSeal4State& out, uint8_t* k_pool, uint8_t* v_pool, void* aux_base, int nkv, int hd, int bits);
 
 // Reset sealed_until = 128 (async on stream).
-void kv_seal4_reset(const KvSeal4State& st, cudaStream_t stream);
+void kv_seal4_reset(const KvSeal4State& st, void* stream);
 
 // Append N tokens at known host pos0..pos0+N-1 (prefill). Seals blocks up to (pos0 + N - 32) & ~15.
-void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v, int N, int pos0, int nkv, int hd, cudaStream_t stream);
+void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v, int N, int pos0, int nkv, int hd, void* stream);
 
 // Graph-capturable append of n (1..16) tokens at device positions in `steps` (pos at offset 0).
 void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v, int n, const int32_t* steps, int step_stride,
-                         int nkv, int hd, cudaStream_t stream);
+                         int nkv, int hd, void* stream);
 
 // Fused QSA attention over sealed KV (N=1 decode split-K, N=1..16 verify, N<=max_n prefill).
 // `sel_ids` is [N][cap], `steps` is [N][step_stride] (kStepPos=0, kStepNKv=1, kStepWidth=3).
 // `attn_scratch` at least 32 * nh * 16 * (hd + 2) floats.
 void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
-                        int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, cudaStream_t stream);
+                        int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, void* stream);
 
 }  // namespace strata::kernels

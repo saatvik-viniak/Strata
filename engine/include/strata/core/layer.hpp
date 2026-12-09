@@ -36,6 +36,7 @@
 #include "strata/core/weights.hpp"
 
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/kv_seal4.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
@@ -225,6 +226,12 @@ struct QsaState {
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
     bool kv_hybrid = false;
+    /// Seal4 (`--kv seal4`, kv_seal4.hpp): 16-token SealBlock4 blocks (568 B/cell K+V) + fp16 sink/ring aux.
+    /// Main layers only, exactly like hybrid: the MTP drafter's ring state stays plain INT8 (step 8 of the
+    /// S4 spec). A seal state's streaming page granule is 16 cells, not qsa_shapes' 4 - `page_cells` records it.
+    bool kv_seal = false;
+    strata::kernels::KvSeal4State seal;
+    int64_t page_cells = 0;  ///< this state's KV page granule in cells (16 for seal, else qsa_shapes page_size)
     /// K and V go through kv_q4.hpp's Walsh-Hadamard rotation before they are stored, the queries too, the output
     /// back: always for Q4_0, for INT8 by qsa_set_kv_int8_rotate (spreads outlier channels over the scale groups)
     bool kv_rot = false;
@@ -327,8 +334,15 @@ bool qsa_kv_q4();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// Seal4 (`--kv seal4`): 16-token blocks, 568 B/cell K+V, fp16 sink (128) + ring (256) tail. Main layers
+/// only; the MTP ring stays INT8. NOTE (S4, 2026-12-09): pool carve + streaming runs are in, but the core
+/// prompt/decode attention readers and snapshot paths are not wired yet - generate.cpp refuses to serve
+/// with seal4 until they are, rather than producing wrong attention.
+void qsa_set_kv_seal(bool enabled);
+bool qsa_kv_seal();
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid / kKvSeal4).
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_seal) return strata::kernels::kKvSeal4;       // Seal4: two 4544 B runs per 16-token block
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }

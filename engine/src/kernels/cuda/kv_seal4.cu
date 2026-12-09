@@ -656,18 +656,18 @@ void kv_seal4_assign_aux(KvSeal4State& out, uint8_t* k_pool, uint8_t* v_pool, vo
     out.sealed_until = reinterpret_cast<int32_t*>(p);
 }
 
-void kv_seal4_reset(const KvSeal4State& st, cudaStream_t stream) {
-    if (st.sealed_until) k_seal_reset<<<1, 1, 0, stream>>>(st.sealed_until);
+void kv_seal4_reset(const KvSeal4State& st, void* stream) {
+    if (st.sealed_until) k_seal_reset<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until);
 }
 
-void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v, int N, int pos0, int nkv, int hd, cudaStream_t stream) {
+void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v, int N, int pos0, int nkv, int hd, void* stream) {
     if (N <= 0 || !st.k_seal || !st.v_seal) return;
     const size_t w = static_cast<size_t>(nkv) * hd;
     // 1. Sink [0..127]
     if (pos0 < kSealSinkToks) {
         const int n_sink = std::min(N, kSealSinkToks - pos0);
         const size_t total = static_cast<size_t>(n_sink) * w;
-        k_seal_write_sink_host<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(st.k_sink, st.v_sink, k, v, N, pos0, nkv, hd);
+        k_seal_write_sink_host<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(st.k_sink, st.v_sink, k, v, N, pos0, nkv, hd);
     }
     // 2. Seal complete 16-token blocks up to (end - 32) & ~15 BEFORE overwriting ring with the new tail!
     const int end = pos0 + N;
@@ -678,60 +678,60 @@ void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v
     if (blk_end > blk_begin) {
         const dim3 grid(static_cast<unsigned>(blk_end - blk_begin), static_cast<unsigned>(nkv * (hd / 128) * 2));
         if (st.bits == 2) {
-            k_seal_encode_host<2><<<grid, 512, 0, stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, k, v, blk_begin, pos0, N, nkv, hd);
+            k_seal_encode_host<2><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, k, v, blk_begin, pos0, N, nkv, hd);
         } else {
-            k_seal_encode_host<4><<<grid, 512, 0, stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, k, v, blk_begin, pos0, N, nkv, hd);
+            k_seal_encode_host<4><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, k, v, blk_begin, pos0, N, nkv, hd);
         }
-        k_seal_advance_until<<<1, 1, 0, stream>>>(st.sealed_until, target);
+        k_seal_advance_until<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, target);
     }
     // 3. Populate recent ring with the tail [max(0, N - 256)..N)
     const int start_t = std::max(0, N - kSealRingToks);
     const size_t ring_total = static_cast<size_t>(N - start_t) * w;
-    k_seal_write_ring_host<<<static_cast<unsigned>((ring_total + 255) / 256), 256, 0, stream>>>(
+    k_seal_write_ring_host<<<static_cast<unsigned>((ring_total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
         st.k_ring, st.v_ring, k, v, N, pos0, start_t, nkv, hd);
 }
 
 void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v, int n, const int32_t* steps, int step_stride,
-                       int nkv, int hd, cudaStream_t stream) {
+                       int nkv, int hd, void* stream) {
     if (n <= 0 || !st.k_seal || !st.v_seal) return;
     const size_t total = static_cast<size_t>(n) * nkv * hd;
-    k_seal_append_dev_write<<<static_cast<unsigned>((total + 255) / 256), 256, 0, stream>>>(
+    k_seal_append_dev_write<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
         st.k_sink, st.v_sink, st.k_ring, st.v_ring, k, v, n, steps, step_stride, nkv, hd);
     const dim3 grid(2u, static_cast<unsigned>(nkv * (hd / 128) * 2));
     if (st.bits == 2) {
-        k_seal_encode_dev_step<2><<<grid, 512, 0, stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
+        k_seal_encode_dev_step<2><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
     } else {
-        k_seal_encode_dev_step<4><<<grid, 512, 0, stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
+        k_seal_encode_dev_step<4><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
     }
-    k_seal_advance_dev<<<1, 1, 0, stream>>>(st.sealed_until, steps, step_stride, n);
+    k_seal_advance_dev<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, steps, step_stride, n);
 }
 
 void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
-                      int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, cudaStream_t stream) {
+                      int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, void* stream) {
     if (N <= 0 || hd != 256) return;
     // Use split-K for small N (decode / small speculative windows) to saturate Blackwell SMs
     const int n_splits = (N == 1) ? 8 : (N <= 4 ? 4 : 1);
     if (n_splits > 1 && attn_scratch) {
         const dim3 grid(static_cast<unsigned>(nh * n_splits), static_cast<unsigned>(N));
         if (st.bits == 2) {
-            k_seal_attn_256<2, true><<<grid, 128, 0, stream>>>(
+            k_seal_attn_256<2, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
                 st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
         } else {
-            k_seal_attn_256<4, true><<<grid, 128, 0, stream>>>(
+            k_seal_attn_256<4, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
                 st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
         }
-        k_seal_attn_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(N)), 256, 0, stream>>>(
+        k_seal_attn_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(N)), 256, 0, (cudaStream_t) stream>>>(
             attn_scratch, nh, n_splits, out);
     } else {
         const dim3 grid(static_cast<unsigned>(nh), static_cast<unsigned>(N));
         if (st.bits == 2) {
-            k_seal_attn_256<2, false><<<grid, 128, 0, stream>>>(
+            k_seal_attn_256<2, false><<<grid, 128, 0, (cudaStream_t) stream>>>(
                 st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
         } else {
-            k_seal_attn_256<4, false><<<grid, 128, 0, stream>>>(
+            k_seal_attn_256<4, false><<<grid, 128, 0, (cudaStream_t) stream>>>(
                 st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
         }
