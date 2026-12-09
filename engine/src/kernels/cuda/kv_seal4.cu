@@ -838,8 +838,9 @@ void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v,
 void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
                       int cap, int N, int nh, int nkv, int hd, float* attn_scratch, float* out, void* stream) {
     if (N <= 0 || hd != 256) return;
-    // Use split-K for small N (decode / small speculative windows) to saturate Blackwell SMs
-    const int n_splits = (N == 1) ? 8 : (N <= 4 ? 4 : 1);
+    // Use split-K for small N (decode / small speculative windows) to saturate the SMs: Volta's 80 SMs
+    // per card want more than upstream's 8 splits x 16 heads blocks at N=1 (measured S8a: 16 > 8).
+    const int n_splits = (N == 1) ? 16 : (N <= 4 ? 4 : 1);
     if (n_splits > 1 && attn_scratch) {
         const dim3 grid(static_cast<unsigned>(nh * n_splits), static_cast<unsigned>(N));
         if (st.bits == 2) {

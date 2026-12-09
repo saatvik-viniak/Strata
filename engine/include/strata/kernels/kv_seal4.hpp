@@ -127,7 +127,7 @@ void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v,
 // layout is [N][nh][n_splits][hd+2]. Callers size (or assert against) their existing attention scratch with
 // this - the core scratch (qsa_decode_attn_scratch_floats per row) covers every N at hd=256, nh=16.
 inline constexpr size_t kv_seal4_attn_scratch_floats(int N, int nh, int hd) {
-    const int splits = (N == 1) ? 8 : (N <= 4 ? 4 : 1);
+    const int splits = (N == 1) ? 16 : (N <= 4 ? 4 : 1);
     return splits > 1 ? (size_t) N * (size_t) nh * (size_t) splits * (size_t) (hd + 2) : (size_t) 0;
 }
 
