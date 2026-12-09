@@ -3108,6 +3108,37 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
 
 void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
 
+namespace {
+// One Q8_0 block per thread: row ids[r]'s block b, read from the split qs/d planes, written as a GGUF Q80Block.
+__global__ void k_q8_packed_gather_rows(const int8_t* __restrict__ qs, const half* __restrict__ d, int nb,
+                                        const int32_t* __restrict__ ids, int n, uint8_t* __restrict__ out) {
+    const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= std::size_t(n) * nb) return;
+    const int r = int(i / nb), b = int(i % nb);
+    const std::size_t src = std::size_t(ids[r]) * nb + b;
+    uint8_t* o = out + i * sizeof(Q80Block);
+    const half h = d[src];
+    const uint8_t* hb = reinterpret_cast<const uint8_t*>(&h);
+    o[0] = hb[0];
+    o[1] = hb[1];
+    const int8_t* q = qs + src * 32;
+#pragma unroll
+    for (int k = 0; k < 32; ++k) o[2 + k] = static_cast<uint8_t>(q[k]);
+}
+}  // namespace
+
+bool native_q8_0_packed_gather_rows(const void* gguf_weights, const int32_t* ids, int n, void* out_blocks, void* stream) {
+    const int8_t* qs = nullptr;
+    const void* d = nullptr;
+    int n_in = 0, n_out = 0;
+    if (n <= 0 || !native_q8_0_packed_lookup(gguf_weights, &qs, &d, &n_in, &n_out) || n_in % 32 != 0) return false;
+    const int nb = n_in / 32;
+    const std::size_t total = std::size_t(n) * nb;
+    k_q8_packed_gather_rows<<<unsigned((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        qs, static_cast<const half*>(d), nb, ids, n, static_cast<uint8_t*>(out_blocks));
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)
     (void) weights; (void) n_in; (void) n_out; (void) what;

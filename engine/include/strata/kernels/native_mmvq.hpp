@@ -127,6 +127,10 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 /// native_q8_0_sm60_pack makes. Either way native_q8_0_sm60_release must run before the caller frees the matrix.
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q8_0_sm60_release(const void* weights);
+/// Gather rows `ids[0..n)` of a Q8_0 matrix that was PACKED (registered: in place or a copy) back into GGUF Q8_0 blocks
+/// (n rows x n_in/32 blocks of 34 bytes) at `out_blocks`. False (nothing launched) when the matrix is not registered.
+/// The MTP draft-head subset needs it: once the main head is packed in place its GGUF rows no longer exist.
+bool native_q8_0_packed_gather_rows(const void* gguf_weights, const int32_t* ids, int n, void* out_blocks, void* stream);
 
 /// STRATA_Q6_PACKED=1 (opt-in): a packed copy of a Q6_K matrix (the output heads) - the same bytes as ql / qh /
 /// scales / d planes - that native_q6_k_mmvq calls on `weights` read instead (bitwise equal outputs). The copy is
