@@ -1271,7 +1271,7 @@ void usage() {
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv seal4           16-token SealBlock4 KV (FWHT-128 + 4-bit Lloyd-Max, 568 B/cell, kv_seal4.hpp);\n"
                  "                       main layers only (MTP ring stays int8); streams with --kv-resident too.\n"
-                 "                       Snapshot/park/slot-copy for seal4 is S8b-pending: refused while that family is on\n"
+                 "                       streams with --kv-resident and the conversation snapshot family (format 68)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM and the whole K/V\n"
                  "                       in pinned RAM; the freed VRAM goes to expert slots. 0 (default): all of\n"
                  "                       it in VRAM. A context of N cells or fewer is not streamed. The streamed\n"
@@ -5250,34 +5250,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation (opt-in)\n");
     strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V, 816 B/cell
     strata::core::qsa_set_kv_seal(o.kv == "seal4");    // Seal4: 16-token blocks, 568 B/cell (kv_seal4.hpp)
-    if (o.kv == "seal4") {
-        // S8a gate (2026-12-09): append (decode/verify/prefill), streamed residency and the decode, batch and
-        // Volta prompt attention readers are wired, so seal4 serves - EXCEPT the conversation snapshot /
-        // park / slot-copy family (S4 step 7), which S8b is still implementing on another tree. Those paths
-        // would silently mis-copy the seal arrays + sealed_until, so they stay refused with a precise message
-        // until S8b's merge removes this block. seal2 stays rejected above.
-        const auto env1 = [](const char* n) { const char* v = std::getenv(n); return v != nullptr && v[0] == '1'; };
-        const char* scd = std::getenv("STRATA_SLOT_COPY_DIRECT");
-        const bool slot_copy = !(scd != nullptr && scd[0] == '0');   // default on (arch_defaults.cpp)
-        const bool cache = o.conversation_cache_mib > 0 || (o.serve && o.conversation_cache_mib != 0);
-        const bool snapshot_family = env1("STRATA_SLOT_COPY_BATCHSYNC") || env1("STRATA_SLOT_CKPT_MOVE") ||
-                                     env1("STRATA_SLOT_CKPT_KV_DIRECT") || env1("STRATA_CKPT_POOL") ||
-                                     env1("STRATA_PARK_ASYNC") || env1("STRATA_SLOT_READ");
-        if (cache || slot_copy || snapshot_family || o.kv_grow) {
-            std::fprintf(stderr, "strata generate: --kv seal4: refused while %s%s%s%s is enabled - the seal4 "
-                                 "conversation snapshot/park/slot-copy path is S8b's pending work (campaign "
-                                 "qwen4-35b-16x256k-seal4), and serving with it would corrupt the seal arrays "
-                                 "and sealed_until. Disable the conversation cache (--conversation-cache-mib 0), "
-                                 "slot copy (STRATA_SLOT_COPY_DIRECT=0) and the checkpoint/park envs, or use "
-                                 "k8v4/q4_0.\n",
-                         cache ? "the conversation cache" : "",
-                         (cache && (slot_copy || snapshot_family)) ? " + " : "",
-                         slot_copy ? "slot copy" : (snapshot_family ? "the snapshot/park/checkpoint envs" : ""),
-                         o.kv_grow ? " + --kv-grow (the elastic K/V has no seal layout)" : "");
-            return 2;
-        }
-        std::fprintf(stderr, "strata generate: --kv seal4: serving without the conversation snapshot/park/"
-                             "slot-copy family (S8b pending; those stay refused above)\n");
+    if (o.kv == "seal4" && o.kv_grow) {
+        // The elastic K/V (--kv-grow) has no seal layout (kv_plan excludes seal states from it); refuse
+        // rather than silently serving non-elastic. Everything else seal4 serves, snapshots included (S8b).
+        std::fprintf(stderr, "strata generate: --kv seal4 with --kv-grow: the elastic K/V has no seal layout - "
+                             "drop --kv-grow or use k8v4/q4_0\n");
+        return 2;
     }
     if (o.kv_resident < 0) {
         std::fprintf(stderr, "strata generate: --kv-resident must be >= 0\n");
