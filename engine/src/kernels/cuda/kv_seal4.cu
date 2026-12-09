@@ -867,4 +867,73 @@ void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* s
     }
 }
 
+// Dequantize cells [0, n_cells) into the FP16 pool layout the Volta prompt kernel's mode 0 reads
+// ([page4][kvh][cell%4][hd]): sealed blocks decode + un-rotate once here (warp per (cell, kvh, half, pool),
+// the same warp-shuffle FWHT as attention), sink/ring cells copy exact FP16. Sources: the host mirror in
+// identity layout when bound (the prefill streamed case - the append wrote it this chunk), else the VRAM
+// pools through the page table (identity when null). The prompt path stages a whole prefix with this once
+// per chunk instead of dequantizing per query inside the attention tile (S8a speed fix, 2026-12-09).
+__global__ void __launch_bounds__(128)
+k_seal_dequant_pool(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ v_seal,
+                    const uint8_t* __restrict__ host_k_seal, const uint8_t* __restrict__ host_v_seal,
+                    const int32_t* __restrict__ page_table,
+                    const uint16_t* __restrict__ k_sink, const uint16_t* __restrict__ v_sink,
+                    const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
+                    const int32_t* __restrict__ sealed_until,
+                    uint16_t* __restrict__ k_out, uint16_t* __restrict__ v_out,
+                    int n_cells, int nkv, int hd) {
+    const int su = *sealed_until;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int nhalf = hd / 128;
+    // task = ((cell * nkv + kvh) * nhalf + hf) * 2 + is_v, grid-stride over warps
+    const int n_tasks = n_cells * nkv * nhalf * 2;
+    for (int task = (blockIdx.x * 4 + warp); task < n_tasks; task += gridDim.x * 4) {
+        const int is_v = task & 1;
+        const int t = task >> 1;
+        const int hf = t % nhalf;
+        const int kvh = (t / nhalf) % nkv;
+        const int cell = t / (nhalf * nkv);
+        float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        if (cell >= kSealSinkToks && cell < su) {
+            const uint8_t* pool;
+            int blk = cell >> 4;
+            if (host_k_seal != nullptr) {
+                pool = is_v ? host_v_seal : host_k_seal;
+            } else {
+                const int slot = page_table ? page_table[blk] : blk;
+                if (slot < 0) { pool = nullptr; }
+                else { blk = slot; pool = is_v ? v_seal : k_seal; }
+            }
+            if (pool != nullptr) {
+                const size_t base = ((size_t) blk * nkv + kvh) * nhalf + hf;
+                decode_seal_lane4<4>(pool + base * sizeof(SealBlock4), cell & 15, lane, v);
+                warp_fwht128(v, lane);   // un-rotate (the codec's H*D, inverted as in the attn epilogue)
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) v[kk] *= seal_sign(lane * 4 + kk);
+            }
+        } else {
+            const bool sink = cell < kSealSinkToks;
+            const uint16_t* aux = is_v ? (sink ? v_sink : v_ring) : (sink ? k_sink : k_ring);
+            const uint16_t* src = aux + ((size_t) (sink ? cell : (cell & (kSealRingToks - 1))) * nkv + kvh) * hd + hf * 128 + lane * 4;
+#pragma unroll
+            for (int kk = 0; kk < 4; ++kk) v[kk] = f16_bits_to_f32(src[kk]);
+        }
+        uint16_t* dst = (is_v ? v_out : k_out) + (((size_t) (cell >> 2) * nkv + kvh) * 4 + (cell & 3)) * hd + hf * 128 + lane * 4;
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) dst[kk] = f32_to_f16_bits(v[kk]);
+    }
+}
+
+void kv_seal4_dequant_pool(const KvSeal4State& st, uint16_t* k_out, uint16_t* v_out, int n_cells, int nkv, int hd, void* stream) {
+    if (n_cells <= 0 || hd != 256 || !k_out || !v_out) return;
+    const int nhalf = hd / 128;
+    const int tasks = n_cells * nkv * nhalf * 2;
+    const int warps = (tasks + 3) / 4;
+    const int blocks = std::min(4096, (warps + 3) / 4);
+    k_seal_dequant_pool<<<blocks, 128, 0, (cudaStream_t) stream>>>(
+        st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table,
+        st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+        k_out, v_out, n_cells, nkv, hd);
+}
+
 }  // namespace strata::kernels
