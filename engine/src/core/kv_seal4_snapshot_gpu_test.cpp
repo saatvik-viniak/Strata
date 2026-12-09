@@ -195,6 +195,28 @@ void expect_prefix(const std::vector<uint8_t>& got, const std::vector<uint8_t>& 
     check(got.size() >= n && std::memcmp(got.data(), want.data(), n) == 0, label);
 }
 
+// Pool-prefix compare ignoring SealBlock4 pad bytes (pad0 at unit+2, pad1 at unit+1124..1136): the
+// encoder never writes pad1, so a block sealed after a restore keeps whatever bytes the pool held
+// there (scramble garbage in this test, zeros in a qsa_state_zero-ed engine state). Decode never
+// reads the pads; snapshot save/restore carries them verbatim either way (mode0 pattern test).
+bool prefix_eq_mask_pads(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b, size_t n) {
+    constexpr size_t kUnit = 1136, kPad1 = 1124;
+    for (size_t i = 0; i < n; ++i) {
+        const size_t in_unit = i % kUnit;
+        if (in_unit >= 2 && in_unit < 4) continue;
+        if (in_unit >= kPad1) continue;
+        if (a[i] != b[i]) {
+            std::fprintf(stderr, "masked-compare diff at %zu (block %zu, unit off %zu): a=%02x b=%02x\n",
+                         i, i / kBlockPool, in_unit, a[i], b[i]);
+            return false;
+        }
+    }
+    return true;
+}
+void expect_prefix_masked(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want, size_t n, const char* label) {
+    check(got.size() >= n && prefix_eq_mask_pads(got, want, n), label);
+}
+
 void mode0_round_trip() {
     Fixture f(0);
     f.fill(kUpto);
@@ -259,7 +281,7 @@ void mode1_streamed_round_trip() {
 void continuation_identical() {
     Fixture a(0), b(0);
     auto tokens = [](int64_t n, int64_t at) {
-        std::vector<float> kv((size_t) n * 2 * 256);
+        std::vector<float> kv((size_t) n * 2 * 2 * 256);   // K half then V half, each [n][nkv][hd]
         for (size_t i = 0; i < kv.size(); ++i)
             kv[i] = 0.25f * (float)(((i + (size_t) at * 131) * 37) % 13) - 1.5f + (float)(i % 7) * 0.01f;
         return kv;
@@ -274,28 +296,55 @@ void continuation_identical() {
         return std::pair<float*, float*>(kd, vd);
     };
     constexpr int64_t kFirst = 512, kNext = 64;
+    // Zero the pools + aux first (as qsa_state_zero does): bytes past the sealed extent are otherwise
+    // uninitialized_malloc garbage that differs between the two states and is never part of a snapshot.
+    for (Fixture* f : {&a, &b}) {
+        cuda_check(cudaMemset(f->st.seal.k_seal, 0, f->gold_k.size()));
+        cuda_check(cudaMemset(f->st.seal.v_seal, 0, f->gold_v.size()));
+        cuda_check(cudaMemset(seal4_aux_base(f->st.seal), 0, f->full.aux_bytes));
+        kv_seal4_reset(f->st.seal, nullptr);   // sealed_until = 128, as qsa_state_zero leaves it
+    }
     auto first = tokens(kFirst, 0);
     auto [ak, av] = upload(first);
     auto [bk, bv] = upload(first);
     kv_seal4_append_host(a.st.seal, ak, av, (int) kFirst, 0, 2, 256, nullptr);
     kv_seal4_append_host(b.st.seal, bk, bv, (int) kFirst, 0, 2, 256, nullptr);
     cuda_check(cudaDeviceSynchronize());
+    {   // The twins must already be identical before the park, else the test proves nothing.
+        Seal4SnapLayout pre_l;
+        std::string derr;
+        check(seal4_snapshot_layout(kFirst, 2, 256, pre_l, derr), "continuation pre-park layout");
+        expect_prefix(a.read_k(), b.read_k(), pre_l.sealed_bytes, "twins identical K before park");
+        expect_prefix(a.read_v(), b.read_v(), pre_l.sealed_bytes, "twins identical V before park");
+        check(a.read_aux() == b.read_aux(), "twins identical aux before park");
+    }
     std::string err;
     ConversationKv img;
     check(conversation_kv_save(img, a.st, a.g, kFirst, true, err), "continuation park (save)");
     check(a.sealed_until() == su_for(kFirst), "continuation sealed_until at park");
-    // The parked state is destroyed and restored; the twin was never parked.
+    Seal4SnapLayout park_l;
+    check(seal4_snapshot_layout(kFirst, 2, 256, park_l, err), "continuation park layout");
+    // The parked state is destroyed and restored; the twin was never parked. Compare the captured
+    // extent (not the pools' slack past it) plus the whole aux blob.
     a.scramble();
     check(conversation_kv_restore(img, a.st, a.g, kFirst, true, err), "continuation restore");
-    check(a.read_k() == b.read_k() && a.read_aux() == b.read_aux(), "restored == never-parked at park point");
+    expect_prefix(a.read_k(), b.read_k(), park_l.sealed_bytes, "restored K == never-parked (captured extent)");
+    expect_prefix(a.read_v(), b.read_v(), park_l.sealed_bytes, "restored V == never-parked (captured extent)");
+    check(a.read_aux() == b.read_aux(), "restored aux == never-parked at park point");
     auto next = tokens(kNext, kFirst);
     auto [ak2, av2] = upload(next);
     auto [bk2, bv2] = upload(next);
     kv_seal4_append_host(a.st.seal, ak2, av2, (int) kNext, (int) kFirst, 2, 256, nullptr);
     kv_seal4_append_host(b.st.seal, bk2, bv2, (int) kNext, (int) kFirst, 2, 256, nullptr);
     cuda_check(cudaDeviceSynchronize());
-    check(a.read_k() == b.read_k() && a.read_v() == b.read_v() && a.read_aux() == b.read_aux(),
-          "identical continuation after park/restore");
+    // Compare the SEALED extent only (blocks < sealed_until=544): blocks past it are unsealed slack -
+    // the restored state's holds scramble garbage there, the twin's holds zeros, and neither is read
+    // until those blocks seal (from the ring both continuations wrote identically, aux compared whole).
+    Seal4SnapLayout cont_l;
+    check(seal4_snapshot_layout(su_for(kFirst + kNext), 2, 256, cont_l, err), "continuation layout");
+    expect_prefix_masked(a.read_k(), b.read_k(), cont_l.sealed_bytes, "identical continuation K after park/restore");
+    expect_prefix_masked(a.read_v(), b.read_v(), cont_l.sealed_bytes, "identical continuation V after park/restore");
+    check(a.read_aux() == b.read_aux(), "identical continuation aux after park/restore");
     check(a.sealed_until() == su_for(kFirst + kNext), "continuation sealed_until advanced identically");
     for (void* p : {ak, av, bk, bv, ak2, av2, bk2, bv2}) (void) cudaFree(p);
 }
