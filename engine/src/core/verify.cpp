@@ -381,7 +381,14 @@ bool qsa_slots_on() { static const bool v = env_on("STRATA_QSA_SLOTS"); return v
 // kv_mode==0 resident KV), group contiguous rows of the same slot so scores read idx_pooled once per slot, run top-k
 // once across all rows, resolve distinct streamed slots in parallel in a single epoch per slot (falling back to the
 // per-slot/per-row loop if any slot's ntok*max_pages_per_q exceeds its n_slots), and run batched multi-slot attention.
-bool batch_qsa_stream_opt_on() { static const bool v = env_on("STRATA_BATCH_QSA_STREAM_OPT"); return v; }
+// STRATA_KV_STREAM_BATCH=1 is the same grouped resolve under the streaming name: one
+// kv_stream_resolve_groups + copy_groups launch per QSA layer for every slot of the group (instead of a
+// resolve+copy per slot run), async on the window stream and overlapped with the indexer-query branch
+// (the side join waits after it).  Same kernels, same arithmetic -- bit-exact either way.
+bool batch_qsa_stream_opt_on() {
+    static const bool v = env_on("STRATA_BATCH_QSA_STREAM_OPT") || env_on("STRATA_KV_STREAM_BATCH");
+    return v;
+}
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
 bool batch_side_mixer_on() { static const bool v = env_on("STRATA_BATCH_SIDE_MIXER"); return v; }
