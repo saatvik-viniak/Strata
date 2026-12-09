@@ -47,6 +47,8 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, 
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, std::string& error);
 // The bytes of each K/V part (k, v, k_scale, v_scale, pooled) a snapshot of `upto` tokens holds: no state read.
+// Seal4 (format 68, kv_seal4_snapshot.hpp): k/v are the sealed blocks, k_scale carries the aux blob
+// (sink/ring/sealed_until), v_scale is empty - the part slots are positional, the format says what is in them.
 bool conversation_kv_part_sizes(const QsaState& state, const ModelGeometry& g, int64_t upto, bool include_index,
                                 std::array<uint64_t, 5>& sizes, std::string& error);
 // Disk sessions: the read limits this session can ever restore - its geometry and layer range, at most
