@@ -5509,9 +5509,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
                     // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks.
-                    // Seal4 never stages: its prompt attention reads the state's slot pools through the 16-cell
-                    // page_table and falls back to the host mirror per block, so the append's VRAM+host writes
-                    // are the whole store (call-site wiring follows upstream #7707 by darl0510, turbo4 excluded).
+                    // Seal4 skips the PRE-append staging (its stage copy happens after the append, below, from
+                    // the just-written host mirror): the append's VRAM+host writes are the store, and the
+                    // staged prefix is what prompt attention reads (call-site wiring follows upstream #7707
+                    // by darl0510, turbo4 excluded).
                     const bool staged = st.kv_mode == 1 && !st.kv_seal;
                     if (staged) {
                         pt.mark(kPfKvStage, cs);
@@ -5545,6 +5546,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // the pinned host pools (S4b destinations bound in qsa_state_init). Unrotated K/V in,
                         // exactly as decode stores them; the chunk's indexer append below is unaffected.
                         strata::kernels::kv_seal4_append_host(st.seal, m.Kc, m.Vc, (int) T, (int) p0, kNKv, kHeadDim, m.cs);
+                        if (st.kv_mode == 1) {
+                            // Stage the whole prefix (incl. this chunk's sealed blocks) into VRAM by DMA, as
+                            // the other formats' staging does: mode-5 prompt attention then dequantizes from
+                            // VRAM instead of reading the host mirror over PCIe for every query (measured:
+                            // 1,160 tok/s unstaged at 125K vs the 7,724 k8v4 baseline). The ring/sink tail
+                            // still comes from the state's aux arrays (pools overlay below).
+                            strata::kernels::QsaShapes ss = s;
+                            ss.page_size = strata::kernels::kSealBlockToks;
+                            strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                strata::kernels::kKvSeal4,
+                                                                (p0 + T + strata::kernels::kSealBlockToks - 1) / strata::kernels::kSealBlockToks,
+                                                                ss, m.cs);
+                        }
                     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -5804,8 +5818,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                       : core::qsa_attn_pools(st);
+                    // Seal4 streamed: attend over the DMA-staged prefix (identity table), with the state's
+                    // sink/ring/sealed_until overlaid - the staged blocks are all VRAM-resident by construction.
+                    strata::kernels::QsaAttnPools pools = (staged || (st.kv_seal && st.kv_mode == 1))
+                                                              ? pools_of(m.stage, m.ident_table)
+                                                              : core::qsa_attn_pools(st);
+                    if (st.kv_seal && st.kv_mode == 1) {
+                        pools.seal_k_sink = st.seal.k_sink; pools.seal_v_sink = st.seal.v_sink;
+                        pools.seal_k_ring = st.seal.k_ring; pools.seal_v_ring = st.seal.v_ring;
+                        pools.seal_sealed_until = st.seal.sealed_until;
+                    }
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
                     // accuracy but not bitwise (qsa_prompt_attn.hpp). Q4_0 KV, or STRATA_PROMPT_ATTN_OLD=1: the
@@ -9800,6 +9822,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         const strata::kernels::KvHostPools* host_w = host_by_dma ? nullptr : &st.host;
                         if (st.kv_seal) {
                             strata::kernels::kv_seal4_append_host(st.seal, m.Kc, m.Vc, (int) T, (int) p0, kNKv, kHeadDim, cs);
+                            if (st.kv_mode == 1) {
+                                strata::kernels::QsaShapes ss = s;
+                                ss.page_size = strata::kernels::kSealBlockToks;
+                                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                                                                    strata::kernels::kKvSeal4,
+                                                                    (p0 + T + strata::kernels::kSealBlockToks - 1) / strata::kernels::kSealBlockToks,
+                                                                    ss, cs);
+                            }
                         } else if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, cs);
@@ -9875,8 +9905,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                             strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                             m.sel_ids + q0 * m.cap, cs, active);
                         }
-                        const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
-                                                                           : core::qsa_attn_pools(st);
+                        strata::kernels::QsaAttnPools pools = (staged || (st.kv_seal && st.kv_mode == 1))
+                                                                  ? pools_of(m.stage, m.ident_table)
+                                                                  : core::qsa_attn_pools(st);
+                        if (st.kv_seal && st.kv_mode == 1) {
+                            pools.seal_k_sink = st.seal.k_sink; pools.seal_v_sink = st.seal.v_sink;
+                            pools.seal_k_ring = st.seal.k_ring; pools.seal_v_ring = st.seal.v_ring;
+                            pools.seal_sealed_until = st.seal.sealed_until;
+                        }
                         pt.mark(kPfQsaAttn, cs);
                         static const bool old_attn = std::getenv("STRATA_PROMPT_ATTN_OLD") != nullptr;
                         const bool gated = !old_attn && !st.kv_rot && !st.kv_hybrid && qsa_fuse_gate() &&
