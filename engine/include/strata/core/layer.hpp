@@ -313,6 +313,12 @@ int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
+/// The safe streamed-window floor for `rows` simultaneous selections of one slot (verify.cpp's
+/// `ntok * max_pages_per_q` guard, mirrored): every row selects at most idx_top_k+idx_block-1 cells =
+/// ceil(cap/page_size)+1 blocks, and resolve_body leaves a block unplaced (page_table -1, read by
+/// attention as a wild slot) when the misses of one resolve exceed n_slots.  `--kv-resident` below this
+/// is clamped at startup (STRATA_KV_ALLOW_SMALL_WINDOW=1 probes anyway, accepting that risk).
+int64_t qsa_kv_resident_verify_min(const ModelGeometry& g, int64_t rows);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and

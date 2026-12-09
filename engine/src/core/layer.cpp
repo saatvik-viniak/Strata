@@ -797,6 +797,14 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+int64_t qsa_kv_resident_verify_min(const ModelGeometry& g, int64_t rows) {
+    const QsaShapes s = qsa_shapes(g);
+    const int64_t cap = strata::kernels::qsa_selection_width(strata::kernels::kTopkMaxCells, s);
+    const int64_t max_pages_per_q = (cap + s.page_size - 1) / s.page_size + 1;   // verify.cpp:2564's term
+    const int64_t by_rows = std::max<int64_t>(rows, 1) * max_pages_per_q * s.page_size;
+    return std::max(qsa_kv_resident_min(), by_rows);
+}
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);

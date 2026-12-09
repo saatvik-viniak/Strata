@@ -54,6 +54,7 @@ struct SessionState {
     // fewer rows, so per-layer consumers subtract `gdn_ord0`, and every old model-level `qsa_states[0]` use
     // (the shared RoPE table, the prefill staging identity, the MTP rope borrow) reads `qsa_states[primary]`.
     // A range with no QSA layer still carves ONE primary state so those model-level uses stay valid.
+    bool rope_borrowed_external = false;   ///< cos/sin tables are another session's (STRATA_SLOT_SHARED_ROPE): never freed here
     int64_t layer_lo = 0, layer_hi = 0;   ///< resolved by `session_init` (hi = n_layers for the full range)
     int64_t qsa_ord0 = 0;                 ///< global QSA ordinal of the first allocated state
     int64_t qsa_alloc = 0;                ///< allocated QSA states (>= 1 whenever the model has any)
@@ -96,10 +97,23 @@ struct SessionState {
 /// the default full range is byte-identical to the old whole-model carve.  Pure arithmetic - safe to call for
 /// a candidate range before anything is allocated, which is how the layer-split search prices a placement.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+                       int64_t layer_hi = -1, bool borrow_rope = false);
+/// The itemized form of `session_bytes` (STRATA_SLOT_VRAM_REPORT): every carve session_init makes, in MiB-able
+/// bytes, plus the alignment slack and the total.  `borrow_rope` drops the one RoPE table this session would
+/// otherwise own (its primary QSA state borrows another session's table on the same device instead).
+struct SessionBytesBreakdown {
+    uint64_t gdn_buffers = 0, gdn_state = 0, qsa_rope = 0, qsa_states = 0, qsa_buffers = 0;
+    uint64_t moe_buffers = 0, block_buffers = 0, ple_hist = 0, slack = 0, total = 0;
+    int64_t q_n = 0, gdn_n = 0;
+};
+SessionBytesBreakdown session_bytes_breakdown(const ModelGeometry& g, int64_t max_cells, int64_t k,
+                                              int64_t layer_lo = 0, int64_t layer_hi = -1, bool borrow_rope = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
+/// `share_rope` (STRATA_SLOT_SHARED_ROPE): this session's primary QSA state borrows that state's cos/sin
+/// tables (same device, same max_cells/n_rot -- the caller checks) instead of building its own copy; the
+/// table is read-only after the owner's init, so no kernel writes collide.  nullptr keeps the old behaviour.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, const QsaState* share_rope = nullptr);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the
 /// rope kernels' registered angle table, #280), so a later session never rotates by freed memory.
 void session_release(SessionState& s);
