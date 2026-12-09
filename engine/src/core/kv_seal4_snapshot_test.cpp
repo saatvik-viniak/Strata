@@ -160,6 +160,12 @@ void layout_checks() {
     check(seal4_prefix_sealed_until(4064, 17) == 128, "prefix inside sink resets to 128");
     check(seal4_prefix_sealed_until(4064, 0) == 128, "empty prefix resets to 128");
     check(seal4_prefix_sealed_until(128, 4103) == 128, "young image keeps reset su");
+    // The rewind rule (pos & ~15, floored at the sink, never past the source boundary):
+    check(seal4_prefix_sealed_until(4064, 4000) == 4000, "rewind to 4000 sets su=4000 (pos & ~15)");
+    check(seal4_prefix_sealed_until(4064, 4001) == 4000, "rewind to 4001 sets su=4000");
+    check(seal4_prefix_sealed_until(4064, 4063) == 4048, "rewind to 4063 sets su=4048");
+    check(seal4_prefix_sealed_until(960, 500) == 496, "rewind to 500 sets su=496");
+    check(seal4_prefix_sealed_until(496, 4103) == 496, "prefix beyond source su keeps source su");
 }
 
 void round_trips() {
@@ -282,6 +288,87 @@ void rejections() {
     // Extent mismatches.
     check(!restore(img, 4096, st, err), "restore at wrong extent rejected");
     check(!restore_prefix(img, 4103, 4104, st, err), "prefix beyond capture rejected");
+    // A prefix restore from a corrupt-su image is rejected whole (nothing written).
+    for (int32_t bad_su : {8192, 4065}) {
+        Image bad = img;
+        std::memcpy(bad.aux.data() + l.sealed_until_offset, &bad_su, 4);
+        FakeState dst;
+        dst.resize();
+        dst.fill(41, 100);
+        const std::vector<uint8_t> before = dst.aux;
+        check(!restore_prefix(bad, 4103, 500, dst, err) && dst.aux == before,
+              "corrupt-su prefix restore rejected, writes nothing");
+    }
+}
+
+// Streamed (--kv-resident) host model. In conversation_snapshot.cpp, pools() reads the pinned host mirror
+// (logical block order, all blocks) for parts 0/1 of a streamed state and the VRAM aux carve for part 2;
+// a restore rewrites the host mirror (parts 0/1) + aux, and refresh_residency then resets the VRAM window
+// (kv_stream_reset: every slot evicted), so the window is refilled from the host mirror on the next resolve.
+// Here FakeState::k_seal/v_seal ARE the host mirror; `window` is the VRAM slot-ordered slice the save must
+// ignore and the restore must leave to the reset+refill, with only a partial window resident (last blocks).
+void streamed_round_trip() {
+    const int64_t upto = 4103;
+    const size_t block_bytes = 4544;   // kv_seal_block_pool_bytes(2, 256, 4)
+    std::string err;
+    FakeState src;
+    src.resize();
+    src.fill(13, upto);
+    Seal4SnapLayout l;
+    check(seal4_snapshot_layout(upto, kNkv, kHd, l, err), "streamed layout");
+    const int64_t blocks = l.blocks, win_blocks = 8;
+    std::vector<uint8_t> window_k((size_t) win_blocks * block_bytes), window_v((size_t) win_blocks * block_bytes);
+    // The window holds the last 8 logical blocks (slot s = block blocks-8+s), plus stale frontier bytes.
+    std::memcpy(window_k.data(), src.k_seal.data() + (size_t)(blocks - win_blocks) * block_bytes,
+                (size_t) win_blocks * block_bytes);
+    std::memcpy(window_v.data(), src.v_seal.data() + (size_t)(blocks - win_blocks) * block_bytes,
+                (size_t) win_blocks * block_bytes);
+    Image img;
+    check(save(src, upto, 0, img, err), "streamed save");
+    expect_bytes(img.k, src.k_seal.data(), l.sealed_bytes, "streamed save captures the host mirror, logical order");
+    check(std::memcmp(img.k.data(), window_k.data(), (size_t) win_blocks * block_bytes) != 0 ||
+              blocks == win_blocks,
+          "streamed save is not the VRAM window slice");
+    // Restore into a streamed destination: host mirror scrambled, window sentinel (stale slots).
+    FakeState dst;
+    dst.resize();
+    dst.fill(177, 999);
+    std::vector<uint8_t> win_dst_k((size_t) win_blocks * block_bytes, 0xEE), win_dst_v((size_t) win_blocks * block_bytes, 0xEE);
+    check(restore(img, upto, dst, err), "streamed restore");
+    expect_bytes(dst.k_seal, src.k_seal.data(), l.sealed_bytes, "streamed restore repopulates the host mirror");
+    check(dst.aux == src.aux, "streamed restore repopulates the VRAM aux carve (sink/ring/sealed_until)");
+    // refresh_residency model: the window was reset; a resolve for the last blocks refills slots from the host.
+    for (int64_t s = 0; s < win_blocks; ++s) {
+        std::memcpy(win_dst_k.data() + (size_t) s * block_bytes,
+                    dst.k_seal.data() + (size_t)(blocks - win_blocks + s) * block_bytes, block_bytes);
+        std::memcpy(win_dst_v.data() + (size_t) s * block_bytes,
+                    dst.v_seal.data() + (size_t)(blocks - win_blocks + s) * block_bytes, block_bytes);
+    }
+    check(win_dst_k == window_k && win_dst_v == window_v, "window refilled from host mirror == original window");
+    // Streamed prefix restore: host mirror gets the leading blocks only, su rewritten for the rewind,
+    // and the (reset) window then refills the prefix's tail blocks from the host.
+    FakeState pdst;
+    pdst.resize();
+    pdst.fill(99, 3);
+    check(restore_prefix(img, upto, 4000, pdst, err), "streamed prefix restore");
+    Seal4SnapLayout pl;
+    check(seal4_snapshot_layout(4000, kNkv, kHd, pl, err), "streamed prefix layout");
+    expect_bytes(pdst.k_seal, src.k_seal.data(), pl.sealed_bytes, "streamed prefix host mirror = leading blocks");
+    check(pdst.su() == 4000, "streamed prefix sealed_until rewritten (rewind to 4000)");
+    // Small extent, window larger than the conversation: the host mirror still supplies every block.
+    FakeState small;
+    small.resize();
+    small.fill(27, 100);
+    Image simg;
+    check(save(small, 100, 0, simg, err), "streamed small save");
+    FakeState small_dst;
+    small_dst.resize();
+    small_dst.fill(177, 999);
+    check(restore(simg, 100, small_dst, err), "streamed small restore");
+    Seal4SnapLayout sl2;
+    check(seal4_snapshot_layout(100, kNkv, kHd, sl2, err), "streamed small layout");
+    expect_bytes(small_dst.k_seal, small.k_seal.data(), sl2.sealed_bytes, "streamed small extent round-trips");
+    check(small_dst.su() == su_for(100), "streamed small sealed_until");
 }
 
 }  // namespace
@@ -289,6 +376,7 @@ void rejections() {
 int main() {
     layout_checks();
     round_trips();
+    streamed_round_trip();
     rejections();
     std::printf("kv_seal4_snapshot_test: %d checks passed\n", checks);
     return 0;
