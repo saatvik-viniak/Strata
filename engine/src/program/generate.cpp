@@ -1271,7 +1271,7 @@ void usage() {
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv seal4           16-token SealBlock4 KV (FWHT-128 + 4-bit Lloyd-Max, 568 B/cell, kv_seal4.hpp);\n"
                  "                       main layers only (MTP ring stays int8); streams with --kv-resident too.\n"
-                 "                       S4: codec + pools + streaming runs in; core attention/snapshot readers pending\n"
+                 "                       Snapshot/park/slot-copy for seal4 is S8b-pending: refused while that family is on\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM and the whole K/V\n"
                  "                       in pinned RAM; the freed VRAM goes to expert slots. 0 (default): all of\n"
                  "                       it in VRAM. A context of N cells or fewer is not streamed. The streamed\n"
