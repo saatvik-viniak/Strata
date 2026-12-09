@@ -10,8 +10,10 @@
 
 #if !defined(STRATA_USE_HIP)
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #else
 #include <hip/hip_fp16.h>
+#include <hip/hip_runtime.h>
 #endif
 
 namespace strata::kernels {
@@ -87,8 +89,56 @@ __global__ void k_seal_reset(int32_t* sealed_until) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *sealed_until = kSealSinkToks;
 }
 
-// Write sink [0..127] and/or ring [max(pos0, end-256)..end) for host-known prefill range [pos0, pos0+N)
+__global__ void k_seal_set_until(int32_t* sealed_until, int value) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int v = value < kSealSinkToks ? kSealSinkToks : (value & ~(kSealBlockToks - 1));
+        *sealed_until = v;
+    }
+}
+
+// Rewind the sealed boundary to an append's first position (see kv_seal4.hpp). Only ever lowers it, and
+// never below the sink: blocks at or after the boundary are re-sealed from the ring by later appends.
+__global__ void k_seal_rewind_host(int32_t* sealed_until, int pos0) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int reset = max(kSealSinkToks, pos0 & ~(kSealBlockToks - 1));
+        if (reset < *sealed_until) *sealed_until = reset;
+    }
+}
+
+__global__ void k_seal_rewind_dev(int32_t* sealed_until, const int32_t* __restrict__ steps, int step_stride) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        const int pos0 = steps[kStepPos];
+        const int reset = max(kSealSinkToks, pos0 & ~(kSealBlockToks - 1));
+        if (reset < *sealed_until) *sealed_until = reset;
+    }
+}
+
+// One field write to whichever destinations exist (VRAM slot and/or host mirror). The encoded bytes are
+// identical for both, so a streamed block is authoritative in exactly the same form in both places.
+template <typename BlkT>
+__device__ __forceinline__ void seal_put_scale(BlkT* d, uint16_t ms_h) { if (d) { d->mean_scale_f16 = ms_h; d->pad0 = 0; } }
+template <typename BlkT>
+__device__ __forceinline__ void seal_put_mean(BlkT* d, int idx, uint8_t v) { if (d) d->mean_q4[idx] = v; }
+template <typename BlkT>
+__device__ __forceinline__ void seal_put_std(BlkT* d, int idx, uint16_t v) { if (d) d->tok_std_f16[idx] = v; }
+template <typename BlkT>
+__device__ __forceinline__ void seal_put_code(BlkT* d, int idx, uint8_t v) { if (d) d->codes[idx] = v; }
+
+// The VRAM-slot and host-mirror destinations of logical block `blk` (kvh, hf) of one pool. With no page
+// table the slot is the block itself (fully resident, the upstream layout); a streamed block's slot comes
+// from the residency map, and a non-resident block has no VRAM destination (host only, or neither).
+template <typename BlkT>
+__device__ __forceinline__ void seal_destinations(uint8_t* vram_pool, uint8_t* host_pool, const int32_t* page_table,
+                                                  int blk, int nkv, int nhalf, int kvh, int hf, BlkT*& dst_vram, BlkT*& dst_host) {
+    const int slot = page_table ? page_table[blk] : blk;
+    dst_vram = (slot >= 0 && vram_pool) ? reinterpret_cast<BlkT*>(vram_pool) + ((size_t) slot * nkv + kvh) * nhalf + hf : nullptr;
+    dst_host = host_pool ? reinterpret_cast<BlkT*>(host_pool) + ((size_t) blk * nkv + kvh) * nhalf + hf : nullptr;
+}
+
+// Write sink [0..127] and/or ring [max(pos0, end-256)..end) for host-known prefill range [pos0, pos0+N).
+// The host_* mirrors (streamed states) receive the same fp16 values; null when fully resident.
 __global__ void k_seal_write_sink_host(uint16_t* __restrict__ k_sink, uint16_t* __restrict__ v_sink,
+                                       uint16_t* __restrict__ hk_sink, uint16_t* __restrict__ hv_sink,
                                        const float* __restrict__ k, const float* __restrict__ v,
                                        int N, int pos0, int nkv, int hd) {
     const int n_sink = min(N, kSealSinkToks - pos0);
@@ -100,11 +150,16 @@ __global__ void k_seal_write_sink_host(uint16_t* __restrict__ k_sink, uint16_t* 
     const size_t t = i / w;
     const size_t r = i - t * w;
     const size_t dst = static_cast<size_t>(pos0 + static_cast<int>(t)) * w + r;
-    k_sink[dst] = f32_to_f16_bits(k[i]);
-    v_sink[dst] = f32_to_f16_bits(v[i]);
+    const uint16_t kh = f32_to_f16_bits(k[i]);
+    const uint16_t vh = f32_to_f16_bits(v[i]);
+    k_sink[dst] = kh;
+    v_sink[dst] = vh;
+    if (hk_sink) hk_sink[dst] = kh;
+    if (hv_sink) hv_sink[dst] = vh;
 }
 
 __global__ void k_seal_write_ring_host(uint16_t* __restrict__ k_ring, uint16_t* __restrict__ v_ring,
+                                       uint16_t* __restrict__ hk_ring, uint16_t* __restrict__ hv_ring,
                                        const float* __restrict__ k, const float* __restrict__ v,
                                        int N, int pos0, int start_t, int nkv, int hd) {
     const int cnt = N - start_t;
@@ -119,8 +174,12 @@ __global__ void k_seal_write_ring_host(uint16_t* __restrict__ k_ring, uint16_t* 
     const int c = pos0 + t;
     const size_t dst = static_cast<size_t>(c & (kSealRingToks - 1)) * w + r;
     const size_t src = static_cast<size_t>(t) * w + r;
-    k_ring[dst] = f32_to_f16_bits(k[src]);
-    v_ring[dst] = f32_to_f16_bits(v[src]);
+    const uint16_t kh = f32_to_f16_bits(k[src]);
+    const uint16_t vh = f32_to_f16_bits(v[src]);
+    k_ring[dst] = kh;
+    v_ring[dst] = vh;
+    if (hk_ring) hk_ring[dst] = kh;
+    if (hv_ring) hv_ring[dst] = vh;
 }
 
 // Seal a contiguous range of 16-token blocks [blk_begin, blk_end) during host prefill.
@@ -129,11 +188,17 @@ __global__ void k_seal_write_ring_host(uint16_t* __restrict__ k_ring, uint16_t* 
 template <int BITS>
 __global__ void __launch_bounds__(512)
 k_seal_encode_host(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
+                   uint8_t* __restrict__ host_k_seal, uint8_t* __restrict__ host_v_seal,
+                   const int32_t* __restrict__ page_table,
                    const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
                    const float* __restrict__ k_in, const float* __restrict__ v_in,
+                   const int32_t* __restrict__ sealed_until,
                    int blk_begin, int pos0, int N, int nkv, int hd) {
     const int nhalf = hd / 128;
     const int blk = blk_begin + static_cast<int>(blockIdx.x);
+    // Already sealed (the overlap block of a forward chunk, or everything below a rewind boundary the
+    // append head already lowered): its bytes stand and must not be touched from possibly-stale ring data.
+    if (sealed_until && (blk << 4) < *sealed_until) return;
     const int y = static_cast<int>(blockIdx.y);
     const int is_v = y / (nkv * nhalf);
     const int rem  = y - is_v * (nkv * nhalf);
@@ -191,14 +256,15 @@ k_seal_encode_host(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
     __syncthreads();
 
     using BlkT = typename std::conditional<BITS == 2, SealBlock2, SealBlock4>::type;
-    BlkT* dst_blk = reinterpret_cast<BlkT*>(is_v ? v_seal : k_seal) + (static_cast<size_t>(blk) * nkv + kvh) * nhalf + hf;
+    BlkT *dst_vram, *dst_host;
+    seal_destinations<BlkT>(is_v ? v_seal : k_seal, is_v ? host_v_seal : host_k_seal, page_table, blk, nkv, nhalf, kvh, hf, dst_vram, dst_host);
 
     if (tid == 0) {
         const float max_abs = fmaxf(fmaxf(sm_max[0], sm_max[1]), fmaxf(sm_max[2], sm_max[3]));
         const float ms = (max_abs > 0.0f) ? (max_abs / 7.5f) : 0.0f;
         const uint16_t ms_h = f32_to_f16_bits(ms);
-        dst_blk->mean_scale_f16 = ms_h;
-        dst_blk->pad0 = 0;
+        seal_put_scale(dst_vram, ms_h);
+        seal_put_scale(dst_host, ms_h);
         sm_mean_scale = f16_bits_to_f32(ms_h);  // decode using the exact stored FP16 mean_scale!
     }
     __syncthreads();
@@ -208,7 +274,8 @@ k_seal_encode_host(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
         const float inv_ms = (ms > 0.0f) ? (1.0f / ms) : 0.0f;
         const int q0 = max(0, min(15, static_cast<int>(rintf(sm_mu[tid * 2 + 0] * inv_ms + 7.5f))));
         const int q1 = max(0, min(15, static_cast<int>(rintf(sm_mu[tid * 2 + 1] * inv_ms + 7.5f))));
-        dst_blk->mean_q4[tid] = static_cast<uint8_t>(q0 | (q1 << 4));
+        seal_put_mean(dst_vram, tid, static_cast<uint8_t>(q0 | (q1 << 4)));
+        seal_put_mean(dst_host, tid, static_cast<uint8_t>(q0 | (q1 << 4)));
         sm_mu[tid * 2 + 0] = (static_cast<float>(q0) - 7.5f) * ms;
         sm_mu[tid * 2 + 1] = (static_cast<float>(q1) - 7.5f) * ms;
     }
@@ -226,7 +293,7 @@ k_seal_encode_host(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
     for (int off = 16; off >= 1; off >>= 1) var += __shfl_xor_sync(0xffffffffu, var, off);
     const float std_v = sqrtf(var * (1.0f / 128.0f));
     const uint16_t std_h = f32_to_f16_bits(std_v);
-    if (lane == 0) dst_blk->tok_std_f16[warp] = std_h;
+    if (lane == 0) { seal_put_std(dst_vram, warp, std_h); seal_put_std(dst_host, warp, std_h); }
     const float std_q = f16_bits_to_f32(std_h);
     const float inv_std = (std_q > 1e-12f) ? (1.0f / std_q) : 0.0f;
 
@@ -235,14 +302,17 @@ k_seal_encode_host(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
         const uint32_t q1 = quant_lloyd4(res[1] * inv_std);
         const uint32_t q2 = quant_lloyd4(res[2] * inv_std);
         const uint32_t q3 = quant_lloyd4(res[3] * inv_std);
-        dst_blk->codes[warp * 64 + lane * 2 + 0] = static_cast<uint8_t>(q0 | (q1 << 4));
-        dst_blk->codes[warp * 64 + lane * 2 + 1] = static_cast<uint8_t>(q2 | (q3 << 4));
+        seal_put_code(dst_vram, warp * 64 + lane * 2 + 0, static_cast<uint8_t>(q0 | (q1 << 4)));
+        seal_put_code(dst_host, warp * 64 + lane * 2 + 0, static_cast<uint8_t>(q0 | (q1 << 4)));
+        seal_put_code(dst_vram, warp * 64 + lane * 2 + 1, static_cast<uint8_t>(q2 | (q3 << 4)));
+        seal_put_code(dst_host, warp * 64 + lane * 2 + 1, static_cast<uint8_t>(q2 | (q3 << 4)));
     } else {
         const uint32_t q0 = quant_lloyd2(res[0] * inv_std);
         const uint32_t q1 = quant_lloyd2(res[1] * inv_std);
         const uint32_t q2 = quant_lloyd2(res[2] * inv_std);
         const uint32_t q3 = quant_lloyd2(res[3] * inv_std);
-        dst_blk->codes[warp * 32 + lane] = static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6));
+        seal_put_code(dst_vram, warp * 32 + lane, static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)));
+        seal_put_code(dst_host, warp * 32 + lane, static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)));
     }
 }
 
@@ -252,9 +322,12 @@ __global__ void k_seal_advance_until(int32_t* sealed_until, int target) {
     }
 }
 
-// Graph-capturable device-position append for n <= 16 tokens (writes sink if < 128 and always writes ring)
+// Graph-capturable device-position append for n <= 16 tokens (writes sink if < 128 and always writes ring;
+// the host_* mirrors receive the same values on streamed states)
 __global__ void k_seal_append_dev_write(uint16_t* __restrict__ k_sink, uint16_t* __restrict__ v_sink,
                                         uint16_t* __restrict__ k_ring, uint16_t* __restrict__ v_ring,
+                                        uint16_t* __restrict__ hk_sink, uint16_t* __restrict__ hv_sink,
+                                        uint16_t* __restrict__ hk_ring, uint16_t* __restrict__ hv_ring,
                                         const float* __restrict__ k, const float* __restrict__ v,
                                         int n, const int32_t* __restrict__ steps, int step_stride, int nkv, int hd) {
     const size_t w = static_cast<size_t>(nkv) * hd;
@@ -270,10 +343,14 @@ __global__ void k_seal_append_dev_write(uint16_t* __restrict__ k_sink, uint16_t*
     if (c < kSealSinkToks) {
         k_sink[static_cast<size_t>(c) * w + r] = kh;
         v_sink[static_cast<size_t>(c) * w + r] = vh;
+        if (hk_sink) hk_sink[static_cast<size_t>(c) * w + r] = kh;
+        if (hv_sink) hv_sink[static_cast<size_t>(c) * w + r] = vh;
     }
     const size_t ridx = static_cast<size_t>(c & (kSealRingToks - 1)) * w + r;
     k_ring[ridx] = kh;
     v_ring[ridx] = vh;
+    if (hk_ring) hk_ring[ridx] = kh;
+    if (hv_ring) hv_ring[ridx] = vh;
 }
 
 // Graph-capturable seal step after device-position append: checks if (end - 32) & ~15 > *sealed_until,
@@ -282,6 +359,8 @@ __global__ void k_seal_append_dev_write(uint16_t* __restrict__ k_sink, uint16_t*
 template <int BITS>
 __global__ void __launch_bounds__(512)
 k_seal_encode_dev_step(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_seal,
+                       uint8_t* __restrict__ host_k_seal, uint8_t* __restrict__ host_v_seal,
+                       const int32_t* __restrict__ page_table,
                        const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
                        const int32_t* __restrict__ sealed_until,
                        const int32_t* __restrict__ steps, int step_stride, int n, int nkv, int hd) {
@@ -340,14 +419,15 @@ k_seal_encode_dev_step(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_sea
     __syncthreads();
 
     using BlkT = typename std::conditional<BITS == 2, SealBlock2, SealBlock4>::type;
-    BlkT* dst_blk = reinterpret_cast<BlkT*>(is_v ? v_seal : k_seal) + (static_cast<size_t>(blk) * nkv + kvh) * nhalf + hf;
+    BlkT *dst_vram, *dst_host;
+    seal_destinations<BlkT>(is_v ? v_seal : k_seal, is_v ? host_v_seal : host_k_seal, page_table, blk, nkv, nhalf, kvh, hf, dst_vram, dst_host);
 
     if (tid == 0) {
         const float max_abs = fmaxf(fmaxf(sm_max[0], sm_max[1]), fmaxf(sm_max[2], sm_max[3]));
         const float ms = (max_abs > 0.0f) ? (max_abs / 7.5f) : 0.0f;
         const uint16_t ms_h = f32_to_f16_bits(ms);
-        dst_blk->mean_scale_f16 = ms_h;
-        dst_blk->pad0 = 0;
+        seal_put_scale(dst_vram, ms_h);
+        seal_put_scale(dst_host, ms_h);
         sm_mean_scale = f16_bits_to_f32(ms_h);
     }
     __syncthreads();
@@ -357,7 +437,8 @@ k_seal_encode_dev_step(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_sea
         const float inv_ms = (ms > 0.0f) ? (1.0f / ms) : 0.0f;
         const int q0 = max(0, min(15, static_cast<int>(rintf(sm_mu[tid * 2 + 0] * inv_ms + 7.5f))));
         const int q1 = max(0, min(15, static_cast<int>(rintf(sm_mu[tid * 2 + 1] * inv_ms + 7.5f))));
-        dst_blk->mean_q4[tid] = static_cast<uint8_t>(q0 | (q1 << 4));
+        seal_put_mean(dst_vram, tid, static_cast<uint8_t>(q0 | (q1 << 4)));
+        seal_put_mean(dst_host, tid, static_cast<uint8_t>(q0 | (q1 << 4)));
         sm_mu[tid * 2 + 0] = (static_cast<float>(q0) - 7.5f) * ms;
         sm_mu[tid * 2 + 1] = (static_cast<float>(q1) - 7.5f) * ms;
     }
@@ -374,7 +455,7 @@ k_seal_encode_dev_step(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_sea
     for (int off = 16; off >= 1; off >>= 1) var += __shfl_xor_sync(0xffffffffu, var, off);
     const float std_v = sqrtf(var * (1.0f / 128.0f));
     const uint16_t std_h = f32_to_f16_bits(std_v);
-    if (lane == 0) dst_blk->tok_std_f16[warp] = std_h;
+    if (lane == 0) { seal_put_std(dst_vram, warp, std_h); seal_put_std(dst_host, warp, std_h); }
     const float std_q = f16_bits_to_f32(std_h);
     const float inv_std = (std_q > 1e-12f) ? (1.0f / std_q) : 0.0f;
 
@@ -383,14 +464,17 @@ k_seal_encode_dev_step(uint8_t* __restrict__ k_seal, uint8_t* __restrict__ v_sea
         const uint32_t q1 = quant_lloyd4(res[1] * inv_std);
         const uint32_t q2 = quant_lloyd4(res[2] * inv_std);
         const uint32_t q3 = quant_lloyd4(res[3] * inv_std);
-        dst_blk->codes[warp * 64 + lane * 2 + 0] = static_cast<uint8_t>(q0 | (q1 << 4));
-        dst_blk->codes[warp * 64 + lane * 2 + 1] = static_cast<uint8_t>(q2 | (q3 << 4));
+        seal_put_code(dst_vram, warp * 64 + lane * 2 + 0, static_cast<uint8_t>(q0 | (q1 << 4)));
+        seal_put_code(dst_host, warp * 64 + lane * 2 + 0, static_cast<uint8_t>(q0 | (q1 << 4)));
+        seal_put_code(dst_vram, warp * 64 + lane * 2 + 1, static_cast<uint8_t>(q2 | (q3 << 4)));
+        seal_put_code(dst_host, warp * 64 + lane * 2 + 1, static_cast<uint8_t>(q2 | (q3 << 4)));
     } else {
         const uint32_t q0 = quant_lloyd2(res[0] * inv_std);
         const uint32_t q1 = quant_lloyd2(res[1] * inv_std);
         const uint32_t q2 = quant_lloyd2(res[2] * inv_std);
         const uint32_t q3 = quant_lloyd2(res[3] * inv_std);
-        dst_blk->codes[warp * 32 + lane] = static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6));
+        seal_put_code(dst_vram, warp * 32 + lane, static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)));
+        seal_put_code(dst_host, warp * 32 + lane, static_cast<uint8_t>(q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)));
     }
 }
 
@@ -440,6 +524,8 @@ __device__ __forceinline__ void decode_seal_lane4(const void* blk_ptr, int sub, 
 template <int BITS, bool SPLIT>
 __global__ void __launch_bounds__(128)
 k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ v_seal,
+                const uint8_t* __restrict__ host_k_seal, const uint8_t* __restrict__ host_v_seal,
+                const int32_t* __restrict__ page_table,
                 const uint16_t* __restrict__ k_sink, const uint16_t* __restrict__ v_sink,
                 const uint16_t* __restrict__ k_ring, const uint16_t* __restrict__ v_ring,
                 const int32_t* __restrict__ sealed_until,
@@ -496,12 +582,18 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
         const bool is_sealed = (!is_sink && c < su);
 
         if (is_sealed) {
-            const size_t blk_base = (static_cast<size_t>(c >> 4) * nkv + kvh) * 2;
+            // Residency indirection: the 16-token block's VRAM slot from the page table (identity when
+            // there is none); a block the resolve did not bring in (slot < 0) is read from the host
+            // mirror instead (device-mapped, slower but correct), and with neither it decodes as zero.
+            const int blk16 = c >> 4;
+            const int slot = page_table ? page_table[blk16] : blk16;
+            const uint8_t* kpool = (slot >= 0) ? k_seal : host_k_seal;
+            const size_t blk_base = (static_cast<size_t>(slot >= 0 ? slot : blk16) * nkv + kvh) * 2;
             const int sub = c & 15;
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                float kr[4];
-                decode_seal_lane4<BITS>(k_seal + (blk_base + hf) * kBlkBytes, sub, lane, kr);
+                float kr[4] = {};
+                if (kpool) decode_seal_lane4<BITS>(kpool + (blk_base + hf) * kBlkBytes, sub, lane, kr);
                 dot += qr[hf][0] * kr[0] + qr[hf][1] * kr[1] + qr[hf][2] * kr[2] + qr[hf][3] * kr[3];
             }
         } else {
@@ -534,12 +626,15 @@ k_seal_attn_256(const uint8_t* __restrict__ k_seal, const uint8_t* __restrict__ 
         }
 
         if (is_sealed) {
-            const size_t blk_base = (static_cast<size_t>(c >> 4) * nkv + kvh) * 2;
+            const int blk16 = c >> 4;
+            const int slot = page_table ? page_table[blk16] : blk16;
+            const uint8_t* vpool = (slot >= 0) ? v_seal : host_v_seal;
+            const size_t blk_base = (static_cast<size_t>(slot >= 0 ? slot : blk16) * nkv + kvh) * 2;
             const int sub = c & 15;
 #pragma unroll
             for (int hf = 0; hf < 2; ++hf) {
-                float vr[4];
-                decode_seal_lane4<BITS>(v_seal + (blk_base + hf) * kBlkBytes, sub, lane, vr);
+                float vr[4] = {};
+                if (vpool) decode_seal_lane4<BITS>(vpool + (blk_base + hf) * kBlkBytes, sub, lane, vr);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) acc_s[hf][k] = fmaf(p, vr[k], acc_s[hf][k]);
             }
@@ -660,14 +755,42 @@ void kv_seal4_reset(const KvSeal4State& st, void* stream) {
     if (st.sealed_until) k_seal_reset<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until);
 }
 
+void kv_seal4_rewind_host(const KvSeal4State& st, int pos, void* stream) {
+    if (st.sealed_until) k_seal_rewind_host<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, pos);
+}
+
+void kv_seal4_rewind_dev(const KvSeal4State& st, const int32_t* steps, int step_stride, void* stream) {
+    if (st.sealed_until && steps) k_seal_rewind_dev<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, steps, step_stride);
+}
+
+int32_t kv_seal4_sealed_until_sync(const KvSeal4State& st) {
+    int32_t v = kSealSinkToks;
+    if (st.sealed_until) {
+#if !defined(STRATA_USE_HIP)
+        (void) cudaMemcpy(&v, st.sealed_until, sizeof(v), cudaMemcpyDeviceToHost);
+#else
+        (void) hipMemcpy(&v, st.sealed_until, sizeof(v), hipMemcpyDeviceToHost);
+#endif
+    }
+    return v;
+}
+
+void kv_seal4_set_sealed_until(const KvSeal4State& st, int32_t value, void* stream) {
+    if (st.sealed_until) k_seal_set_until<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, value);
+}
+
 void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v, int N, int pos0, int nkv, int hd, void* stream) {
     if (N <= 0 || !st.k_seal || !st.v_seal) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    // 0. A rewind to pos0 re-opens sealing at pos0 & ~15 first; the encoder below then skips every block
+    // already sealed, so a divergent continuation never rewrites a committed block's bytes.
+    kv_seal4_rewind_host(st, pos0, stream);
     const size_t w = static_cast<size_t>(nkv) * hd;
     // 1. Sink [0..127]
     if (pos0 < kSealSinkToks) {
         const int n_sink = std::min(N, kSealSinkToks - pos0);
         const size_t total = static_cast<size_t>(n_sink) * w;
-        k_seal_write_sink_host<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(st.k_sink, st.v_sink, k, v, N, pos0, nkv, hd);
+        k_seal_write_sink_host<<<static_cast<unsigned>((total + 255) / 256), 256, 0, cs>>>(st.k_sink, st.v_sink, st.host_k_sink, st.host_v_sink, k, v, N, pos0, nkv, hd);
     }
     // 2. Seal complete 16-token blocks up to (end - 32) & ~15 BEFORE overwriting ring with the new tail!
     const int end = pos0 + N;
@@ -678,32 +801,38 @@ void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v
     if (blk_end > blk_begin) {
         const dim3 grid(static_cast<unsigned>(blk_end - blk_begin), static_cast<unsigned>(nkv * (hd / 128) * 2));
         if (st.bits == 2) {
-            k_seal_encode_host<2><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, k, v, blk_begin, pos0, N, nkv, hd);
+            k_seal_encode_host<2><<<grid, 512, 0, cs>>>(st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_ring, st.v_ring, k, v, st.sealed_until, blk_begin, pos0, N, nkv, hd);
         } else {
-            k_seal_encode_host<4><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, k, v, blk_begin, pos0, N, nkv, hd);
+            k_seal_encode_host<4><<<grid, 512, 0, cs>>>(st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_ring, st.v_ring, k, v, st.sealed_until, blk_begin, pos0, N, nkv, hd);
         }
-        k_seal_advance_until<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, target);
+        k_seal_advance_until<<<1, 1, 0, cs>>>(st.sealed_until, target);
     }
     // 3. Populate recent ring with the tail [max(0, N - 256)..N)
     const int start_t = std::max(0, N - kSealRingToks);
     const size_t ring_total = static_cast<size_t>(N - start_t) * w;
-    k_seal_write_ring_host<<<static_cast<unsigned>((ring_total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        st.k_ring, st.v_ring, k, v, N, pos0, start_t, nkv, hd);
+    k_seal_write_ring_host<<<static_cast<unsigned>((ring_total + 255) / 256), 256, 0, cs>>>(
+        st.k_ring, st.v_ring, st.host_k_ring, st.host_v_ring, k, v, N, pos0, start_t, nkv, hd);
 }
 
 void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v, int n, const int32_t* steps, int step_stride,
                        int nkv, int hd, void* stream) {
     if (n <= 0 || !st.k_seal || !st.v_seal) return;
+    const cudaStream_t cs = (cudaStream_t) stream;
+    // A rewrite behind the sealed boundary (checkpoint rewind / far rollback) re-opens sealing there
+    // before the ring is overwritten; ordinary appends and <=16-token draft rollbacks are no-ops here
+    // because sealing lags 32 tokens behind anything still speculative.
+    kv_seal4_rewind_dev(st, steps, step_stride, stream);
     const size_t total = static_cast<size_t>(n) * nkv * hd;
-    k_seal_append_dev_write<<<static_cast<unsigned>((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        st.k_sink, st.v_sink, st.k_ring, st.v_ring, k, v, n, steps, step_stride, nkv, hd);
+    k_seal_append_dev_write<<<static_cast<unsigned>((total + 255) / 256), 256, 0, cs>>>(
+        st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.host_k_sink, st.host_v_sink, st.host_k_ring, st.host_v_ring,
+        k, v, n, steps, step_stride, nkv, hd);
     const dim3 grid(2u, static_cast<unsigned>(nkv * (hd / 128) * 2));
     if (st.bits == 2) {
-        k_seal_encode_dev_step<2><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
+        k_seal_encode_dev_step<2><<<grid, 512, 0, cs>>>(st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
     } else {
-        k_seal_encode_dev_step<4><<<grid, 512, 0, (cudaStream_t) stream>>>(st.k_seal, st.v_seal, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
+        k_seal_encode_dev_step<4><<<grid, 512, 0, cs>>>(st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_ring, st.v_ring, st.sealed_until, steps, step_stride, n, nkv, hd);
     }
-    k_seal_advance_dev<<<1, 1, 0, (cudaStream_t) stream>>>(st.sealed_until, steps, step_stride, n);
+    k_seal_advance_dev<<<1, 1, 0, cs>>>(st.sealed_until, steps, step_stride, n);
 }
 
 void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* sel_ids, const int32_t* steps, int step_stride,
@@ -715,11 +844,11 @@ void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* s
         const dim3 grid(static_cast<unsigned>(nh * n_splits), static_cast<unsigned>(N));
         if (st.bits == 2) {
             k_seal_attn_256<2, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
         } else {
             k_seal_attn_256<4, true><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, n_splits, attn_scratch, out);
         }
         k_seal_attn_merge_256<<<dim3(static_cast<unsigned>(nh), static_cast<unsigned>(N)), 256, 0, (cudaStream_t) stream>>>(
@@ -728,11 +857,11 @@ void kv_seal4_attention(const KvSeal4State& st, const float* q, const int32_t* s
         const dim3 grid(static_cast<unsigned>(nh), static_cast<unsigned>(N));
         if (st.bits == 2) {
             k_seal_attn_256<2, false><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
         } else {
             k_seal_attn_256<4, false><<<grid, 128, 0, (cudaStream_t) stream>>>(
-                st.k_seal, st.v_seal, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+                st.k_seal, st.v_seal, st.host_k_seal, st.host_v_seal, st.page_table, st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
                 q, sel_ids, steps, step_stride, cap, nh, nkv, 1, nullptr, out);
         }
     }

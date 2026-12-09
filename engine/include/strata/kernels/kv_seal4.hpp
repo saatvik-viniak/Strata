@@ -70,14 +70,28 @@ inline constexpr size_t kv_seal_block_pool_bytes(int nkv, int hd, int bits) {
 }
 
 struct KvSeal4State {
-    uint8_t* k_seal = nullptr;        // [max_ctx/16][nkv][hd/128] SealBlock4 (blocks of 16 tokens)
+    uint8_t* k_seal = nullptr;        // VRAM slots: streamed -> n_slots blocks, resident -> max_ctx/16 blocks
     uint8_t* v_seal = nullptr;
-    uint16_t* k_sink = nullptr;       // [128][nkv][hd] fp16
+    uint16_t* k_sink = nullptr;       // [128][nkv][hd] fp16 (always resident, in the aux carve)
     uint16_t* v_sink = nullptr;
-    uint16_t* k_ring = nullptr;       // [256][nkv][hd] fp16
+    uint16_t* k_ring = nullptr;       // [256][nkv][hd] fp16 (always resident)
     uint16_t* v_ring = nullptr;
     int32_t* sealed_until = nullptr;  // [1] device scalar: sealed boundary (multiple of 16, >= 128)
     int bits = 4;                     // core exposes only 4; 2 kept for upstream layout parity
+    // Core streaming residency (S4b): logical 16-token block -> VRAM slot, or -1 when the block lives only
+    // in the host mirror. nullptr means the identity mapping (fully resident, upstream layout). The pointer
+    // is the state's own page_table (layer.cpp binds it); the seal kernels read it on device, so a streamed
+    // block is addressed by slot and a non-resident block by its host-mirror offset (device-mapped pinned).
+    const int32_t* page_table = nullptr;
+    // Host mirror, device pointers into pinned mapped memory (null when fully resident): every sealed block
+    // is written here as well as to its VRAM slot, and the sink/ring tail is mirrored token by token, so the
+    // host copy is authoritative for streamed states exactly as in the other KV formats.
+    uint8_t* host_k_seal = nullptr;   // [n_blocks][nkv][hd/128] SealBlock4, identity (logical) layout
+    uint8_t* host_v_seal = nullptr;
+    uint16_t* host_k_sink = nullptr;  // [128][nkv][hd] fp16 mirrors of the aux arrays above
+    uint16_t* host_v_sink = nullptr;
+    uint16_t* host_k_ring = nullptr;  // [256][nkv][hd] fp16
+    uint16_t* host_v_ring = nullptr;
 };
 
 // Carve the fixed aux buffers (sink + ring + sealed_until) from `aux_base`; bind pools.
@@ -86,12 +100,36 @@ void kv_seal4_assign_aux(KvSeal4State& out, uint8_t* k_pool, uint8_t* v_pool, vo
 // Reset sealed_until = 128 (async on stream).
 void kv_seal4_reset(const KvSeal4State& st, void* stream);
 
+// Rewind (async on stream): sealed_until = min(sealed_until, max(128, pos & ~15)). Launched at the head of
+// every append, so an append at pos < sealed_until (a rejected draft re-appended further back, a prompt
+// checkpoint rewind, a snapshot prefix restore) re-seals only from the rewound boundary; blocks below it
+// keep their bytes. A no-op for ordinary forward appends (sealing lags 32 behind the newest token).
+// Requires the ring to still hold the boundary block's prefix tokens - true for speculative rollback (the
+// lag keeps uncommitted rows unsealed) and for snapshot restores, which restore the ring with the prefix.
+// `pos` is host-known (prefill) or read from steps[0] on device (decode/verify).
+void kv_seal4_rewind_host(const KvSeal4State& st, int pos, void* stream);
+void kv_seal4_rewind_dev(const KvSeal4State& st, const int32_t* steps, int step_stride, void* stream);
+
+// The sealed boundary, read back synchronously. For snapshot save / host-side state machines only: never
+// call inside a captured graph or on a hot decode path (it synchronizes the device).
+int32_t kv_seal4_sealed_until_sync(const KvSeal4State& st);
+// Set the sealed boundary (async on stream), clamped to >= 128 and rounded down to 16. Snapshot restore.
+void kv_seal4_set_sealed_until(const KvSeal4State& st, int32_t value, void* stream);
+
 // Append N tokens at known host pos0..pos0+N-1 (prefill). Seals blocks up to (pos0 + N - 32) & ~15.
 void kv_seal4_append_host(const KvSeal4State& st, const float* k, const float* v, int N, int pos0, int nkv, int hd, void* stream);
 
 // Graph-capturable append of n (1..16) tokens at device positions in `steps` (pos at offset 0).
 void kv_seal4_append_dev(const KvSeal4State& st, const float* k, const float* v, int n, const int32_t* steps, int step_stride,
                          int nkv, int hd, void* stream);
+
+// Scratch floats kv_seal4_attention needs for `N` query rows (0 when it runs unsplit, N > 4): the merge
+// layout is [N][nh][n_splits][hd+2]. Callers size (or assert against) their existing attention scratch with
+// this - the core scratch (qsa_decode_attn_scratch_floats per row) covers every N at hd=256, nh=16.
+inline constexpr size_t kv_seal4_attn_scratch_floats(int N, int nh, int hd) {
+    const int splits = (N == 1) ? 8 : (N <= 4 ? 4 : 1);
+    return splits > 1 ? (size_t) N * (size_t) nh * (size_t) splits * (size_t) (hd + 2) : (size_t) 0;
+}
 
 // Fused QSA attention over sealed KV (N=1 decode split-K, N=1..16 verify, N<=max_n prefill).
 // `sel_ids` is [N][cap], `steps` is [N][step_stride] (kStepPos=0, kStepNKv=1, kStepWidth=3).
