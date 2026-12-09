@@ -2568,7 +2568,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::QsaScoreGroups sg{};
                 strata::kernels::KvResolveGroups rg{};
                 if (stream_opt_ok) {
-                    const int64_t max_pages_per_q = (cap_ + s.page_size - 1) / s.page_size + 1;
+                    // Per-slot granule below (seal states stream 16-cell blocks, sx.page_cells); the 4-cell
+                    // page_size would overstate a seal slot's need 4x and needlessly drop the grouped path.
                     for (int t = tb; t < te && stream_opt_ok;) {
                         const int first = t;
                         while (t < te && brow_[t] == brow_[first]) ++t;
@@ -2588,6 +2589,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         sg.ntok[sg.ng] = ntok;
                         ++sg.ng;
                         if (sx.kv_mode == 1) {
+                            const int64_t max_pages_per_q = (cap_ + sx.page_cells - 1) / sx.page_cells + 1;
                             // Never split one slot across two concurrent resolve groups; if ntok*max_pages_per_q
                             // exceeds this slot's resident capacity (or n_slots < 1024), fall back to the default loop.
                             const int64_t min_slots = std::max<int64_t>((int64_t) ntok * max_pages_per_q, 1024);
@@ -2791,7 +2793,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int32_t* step_b = step_ + tb * kStepCount;
                     const float* kc_b = kcur_ + tb * NKV * HD;
                     const float* vc_b = vcur_ + tb * NKV * HD;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                    if (st.kv_seal) {
+                        // Seal4: per-token device appends (the seal step lags 32 tokens, so a rejected draft
+                        // row re-appended later never touches a sealed block; a far rewind resets
+                        // sealed_until inside the append - S4b). Grouped STRATA_BATCH_APPEND_GROUPS has no
+                        // seal launch yet: batch_rec_ falls through to the per-row loop below instead.
+                        for (int t = tb; t < te; ++t)
+                            strata::kernels::kv_seal4_append_dev(st.seal, kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, 1,
+                                                                 step_ + t * kStepCount, kStepCount, (int) NKV, (int) HD, cs);
+                    } else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         // #1188: a streamed state's host copy gets the window's cells too, as the per-token path below
                         // writes them - without it a block that was not resident when its cells were appended came
                         // back from the host copy without them, and free generation degenerated into repetition
@@ -2870,12 +2880,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     const int first = t;
                     const QsaState& st = slot_ss(first).qsa_states[qi];   // the row's own K/V (ss's outside a batch)
                     // a slot's rows in one launch per pool (slot_runs), where the pool's kind has the launch
-                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8));
+                    t = run_end(first, te, slot_runs && !g_no_batch_kv && (st.kv_hybrid || st.kv_q4 || st.kv_int8 || st.kv_seal));
                     const int m = t - first;
                     const int32_t* step_t = step_ + first * kStepCount;
                     const float* kc = kcur_ + first * NKV * HD;
                     const float* vc = vcur_ + first * NKV * HD;
-                    if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
+                    if (st.kv_seal) {
+                        // Seal4: one append for the run's m same-slot rows (the device append takes n <= 16;
+                        // the encoder inside seals at most the blocks the 32-token lag allows, from the ring).
+                        if (m <= 16) strata::kernels::kv_seal4_append_dev(st.seal, kc, vc, m, step_t, kStepCount, (int) NKV, (int) HD, cs);
+                        else for (int t = first; t < first + m; ++t)
+                            strata::kernels::kv_seal4_append_dev(st.seal, kcur_ + t * NKV * HD, vcur_ + t * NKV * HD, 1,
+                                                                 step_ + t * kStepCount, kStepCount, (int) NKV, (int) HD, cs);
+                    } else if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
                         const KvHostPools hk = kv_hybrid_k_half(st.host), hv = kv_hybrid_v_half(st.host);
                         const bool mirror = st.host.present();   // streamed: the host copy too
                         if (m > 1) {
@@ -2910,6 +2927,20 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
+                // Seal4 batch rows (call-site wiring follows upstream #7707 by darl0510): the fused seal
+                // kernel is per-row (each row's own pools/scratch), so every branch below funnels seal rows
+                // to this loop and keeps its own selection/resolve order. The format is process-global, so
+                // one row decides for the window. Scratch per row is the decode scratch (covers n_splits=8).
+                const bool seal_window = slot_ss(tb).qsa_states[qi].kv_seal;
+                auto seal_attn_row = [&](int t) {
+                    const QsaState& sx = slot_ss(t).qsa_states[qi];
+                    strata::kernels::kv_seal4_attention(sx.seal, qcur_ + t * NH * HD, sel_ + (size_t) t * cap_,
+                                                        step_ + t * kStepCount, kStepCount, (int) cap_, 1,
+                                                        (int) NH, (int) NKV, (int) HD,
+                                                        attn_scratch_ + (size_t) t * attn_scratch_floats_,
+                                                        attn_ + t * NH * HD, cs);
+                };
+                auto seal_attn_rows = [&](int t0, int t1) { for (int t = t0; t < t1; ++t) seal_attn_row(t); };
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -2917,15 +2948,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         return false;
                     }
                     stamp(l, 11, grp);
-                    if (rg.ng > 0)
+                    if (rg.ng > 0) {
+                        // Seal states stream 16-token blocks: the grouped resolve must divide ids by 16
+                        // (runs_of is seal-shaped already), through the state's own granule.
+                        QsaShapes rs = s;
+                        if (seal_window) rs.page_size = strata::kernels::kSealBlockToks;
                         strata::kernels::kv_stream_resolve_groups(rg, sel_ + (size_t) tb * cap_,
-                                                                  step_ + tb * kStepCount, cap_, s, cs);
+                                                                  step_ + tb * kStepCount, cap_, rs, cs);
+                    }
                     stamp(l, 12, grp);
                     if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
-                    for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
+                    if (seal_window) seal_attn_rows(tb, te);
+                    else for (int t0 = tb; t0 < te; t0 += kQsaAttnMaxSlots) {
                         const int m = std::min(te - t0, kQsaAttnMaxSlots);
                         QsaAttnSlotPools px;
                         for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
@@ -2956,7 +2993,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         err = "verify: the queries' branch could not join";
                         return false;
                     }
-                    qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
+                    if (seal_window) seal_attn_rows(tb, te);
+                    else qsa_decode_attn_batch_rows(qcur_ + tb * NH * HD, pr, sel_ + (size_t) tb * cap_, step_ + tb * kStepCount,
                                                cap_, s, attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                attn_ + tb * NH * HD, n_rows, cs);
                 } else
@@ -2979,7 +3017,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             const int m = std::min(te - t0, kQsaAttnMaxSlots);
                             QsaAttnSlotPools px;
                             for (int i = 0; i < m; ++i) px.p[i] = qsa_attn_pools(slot_ss(t0 + i).qsa_states[qi]);
-                            if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
+                            if (seal_window) seal_attn_rows(t0, t0 + m);
+                            else if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
                                                        step_ + t0 * kStepCount, cap_, s,
                                                        attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
                                                        attn_ + t0 * NH * HD, m, cs))
@@ -3021,7 +3060,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             }
                             qsa_block_topk(scores_ + (size_t) t0 * max_blocks_, step_ + t0 * kStepCount, m, max_blocks_,
                                            cap_, s, sel_ + (size_t) t0 * cap_, cs);
-                            if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
+                            if (seal_window) seal_attn_rows(t0, t0 + m);
+                            else if (!qsa_decode_attn_slots(qcur_ + t0 * NH * HD, px, sel_ + (size_t) t0 * cap_,
                                                        step_ + t0 * kStepCount, cap_, s,
                                                        attn_scratch_ + (size_t) t0 * attn_scratch_floats_,
                                                        attn_ + t0 * NH * HD, m, cs))
@@ -3056,11 +3096,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            cap_, s, sel_ + (size_t) first * cap_, cs);
                         }
                         qsa_kv_resolve(sx, *g_, sel_ + (size_t) first * cap_, step_ + first * kStepCount, m, cap_, cs);
+                        if (sx.kv_seal) seal_attn_rows(first, first + m);
+                        else {
                         const QsaAttnPools px = qsa_attn_pools(sx);
                         qsa_decode_attn_batch(qcur_ + first * NH * HD, px, sel_ + (size_t) first * cap_,
                                               step_ + first * kStepCount, cap_, s,
                                               attn_scratch_ + (size_t) first * attn_scratch_floats_,
                                               attn_ + first * NH * HD, m, cs);
+                        }
                     }
                 } else {
                 if (!sidem) idx_select(cs);
@@ -3080,7 +3123,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const QsaAttnPools pools = qsa_attn_pools(st);
                 // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                if (st.kv_seal) {
+                    seal_attn_rows(tb, te);
+                } else if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
                                                           step_ + tb * kStepCount, cap_, s,
                                                           attn_scratch_ + (size_t) tb * attn_scratch_floats_,
                                                           (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
