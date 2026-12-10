@@ -20636,8 +20636,23 @@ int main(int argc, char** argv) {
                                          ? conversations.parked_prefix_tokens(live, live_imgs, checks, cvec_cached)
 #endif
                                          : 0;
-            const bool park_worth = o.conversation_cache_park_gain <= 0 || park_held == 0 ||
-                                    (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain;
+            // STRATA_PARK_SKIP_SLOT_HELD=1 (opt-in): with --batch, the outgoing main-session conversation was just handed to a
+            // slot that still holds it (active, or idle and cached): parking it again copies the whole K/V (~600 MB at 30K
+            // tokens, ~190 ms on the request path) for a copy the slot already is - and that slot is parked by park_slot
+            // before anything overwrites it.  Agentic turns hit this on every request.
+            static const bool park_skip_slot_env = [] {
+                const char* e = std::getenv("STRATA_PARK_SKIP_SLOT_HELD");
+                return e != nullptr && std::atoi(e) != 0;
+            }();
+            bool live_in_slot = false;
+            if (park_skip_slot_env && o.batch > 0 && live_ok && !live.empty() && live_imgs.empty())
+                for (const BSlot& b : bs)
+                    if ((b.active || b.cached) && !b.img && b.ids.size() >= live.size() &&
+                        std::equal(live.begin(), live.end(), b.ids.begin())) { live_in_slot = true; break; }
+            if (live_in_slot)
+                std::fprintf(stderr, "strata serve: conversation cache: skip parking (%zu tokens held by a batch slot)\n", live.size());
+            const bool park_worth = !live_in_slot && (o.conversation_cache_park_gain <= 0 || park_held == 0 ||
+                                    (int64_t) live.size() >= (int64_t) park_held + o.conversation_cache_park_gain);
             // --conversation-cache-rewind-keep N: the request resumes this conversation and at most N of its live
             // tokens are past the resume point.  Those are the client's stripped answer; a park copies the whole K/V
             // (6-8 GB, 4.7-5.0 s measured at 460K) to keep them.  A park only reads, so skipping it cannot change a
