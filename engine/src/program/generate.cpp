@@ -17645,8 +17645,12 @@ int main(int argc, char** argv) {
         // the SAME layer-major pass as the next BGEN's prompt into the named idle slots' sessions (the experts a layer
         // streams are shared), so their own admissions find the prompt in the slot and read nothing.  BCOK <slot> <tokens>
         // says a slot holds its prompt; a declined or failed co-read says nothing and costs nothing.
-        struct CoReq { int slot = -1; std::vector<int64_t> ids; };
+        struct CoReq { int slot = -1; std::vector<int64_t> ids; int hops = 0; };
         std::vector<CoReq> co_pending, co_set;
+        // STRATA_CHAIN_READ: BCO turns whose BGEN never reached the chained read (its own turn read a token or two in its
+        // windows: a turn the chain itself read) wait for the next BGEN's read instead (up to two BGENs, never into the
+        // slot that BGEN admits)
+        bool co_chain_tried = false;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
@@ -19349,6 +19353,23 @@ int main(int argc, char** argv) {
                 admit_slot = (int) b;
                 admit_max_new = mn;
                 adm_drain_ms = line_drain_ms;
+                static const bool chain_log = [] { const char* v = std::getenv("STRATA_CHAIN_READ"); return v != nullptr && std::atoi(v) != 0; }();
+                size_t carried = 0;
+                if (chain_log && !co_chain_tried) {
+                    for (CoReq& c : co_set) {
+                        if (c.slot == (int) b || c.hops >= 2) continue;
+                        bool newer = false;
+                        for (const CoReq& p : co_pending) newer = newer || p.slot == c.slot;
+                        if (newer) continue;
+                        ++c.hops;
+                        co_pending.push_back(std::move(c));
+                        ++carried;
+                    }
+                }
+                co_chain_tried = false;
+                if (chain_log && !co_pending.empty())
+                    std::fprintf(stderr, "strata batch: BGEN %ld with %zu waiting turn(s) sent as BCO (%zu carried over)\n", b,
+                                 co_pending.size(), carried);
                 co_set = std::move(co_pending);
                 co_pending.clear();
                 // Keep `line` intact and point directly at its tail `e2` to avoid copying a multi-megabyte prompt.
@@ -22395,16 +22416,23 @@ int main(int argc, char** argv) {
                         std::vector<ChainF> chain_fs;
                         size_t chain_ran = 0;
                         bool chain_ok = true;
+                        if (q0 == a0) co_chain_tried = true;
                         if (chain_read && !co_prepared && !planned && q0 == a0 && !co_set.empty() && req_imgs.empty() &&
                             !stages.empty() && (!use_mtp || (batch_mtp && slot_mtp.size() == bs.size()))) {
                             const auto tch = Clock::now();
                             const int64_t base_chunk = conc_chunk > 0 && conc_chunk < C && init_aw > 0 ? eff_chunk : 0;
                             int64_t chain_tokens = 0;
+                            std::string skips;   // why a waiting turn is not chained (one line per read, below)
+                            auto skip = [&](const CoReq& c, const char* why) {
+                                skips += (skips.empty() ? "" : "; ") + std::string("slot ") + std::to_string(c.slot) + ": " + why;
+                            };
                             for (const CoReq& c : co_set) {
                                 if (chain_fs.size() >= 7) break;   // (Prefill::kChainMax sessions per chunk is the stage count, not this)
-                                if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot) continue;
+                                if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot) { skip(c, "no such slot"); continue; }
                                 BSlot& sl = bs[(size_t) c.slot];
-                                if (sl.active || sl.partial || !sl.cached) continue;
+                                if (sl.active) { skip(c, "decoding"); continue; }
+                                if (sl.partial) { skip(c, "holds a part-read prompt"); continue; }
+                                if (!sl.cached) { skip(c, "holds nothing"); continue; }
                                 bool dup = false;
                                 for (const ChainF& u : chain_fs) dup = dup || u.slot == c.slot;
                                 if (dup) continue;
@@ -22427,7 +22455,12 @@ int main(int argc, char** argv) {
                                     }
                                     if (ck != nullptr) from = (int64_t) ck->ids.size();
                                 }
-                                if (from < 0 || want - from < 16) continue;
+                                if (from < 0) {
+                                    skip(c, ("holds another conversation (" + std::to_string(sl.ids.size()) + " tokens, " +
+                                             std::to_string(sl.checks.size()) + " checkpoints)").c_str());
+                                    continue;
+                                }
+                                if (want - from < 16) { skip(c, "under 16 new tokens"); continue; }
                                 std::string de;
                                 if (use_mtp) {
                                     const strata::core::OnDevice on_d(slot_mtp[(size_t) c.slot]->device());
@@ -22468,6 +22501,8 @@ int main(int argc, char** argv) {
                                 chain_tokens += f.n;
                                 chain_fs.push_back(f);
                             }
+                            if (!skips.empty())
+                                std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: not chained: %s\n", skips.c_str());
                             if (!chain_fs.empty()) {
                                 std::string who;
                                 for (const ChainF& f : chain_fs)
