@@ -22203,6 +22203,14 @@ int main(int argc, char** argv) {
                             const char* v = std::getenv("STRATA_CONC_ADAPTIVE");
                             return v != nullptr && std::atoi(v) != 0;
                         }();
+                        static const int64_t conc_hi_chunk = [] {
+                            const char* v = std::getenv("STRATA_CONC_HI_CHUNK");
+                            return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+                        }();
+                        static const bool conc_even = [] {
+                            const char* v = std::getenv("STRATA_CONC_EVEN");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
                         bool read_ok = true;
                         std::string read_err;
                         in_prompt_read = true;
@@ -22236,7 +22244,15 @@ int main(int argc, char** argv) {
                             if (!conc_adaptive) eff_chunk = conc_chunk;
                             else if (init_aw <= 1) eff_chunk = 0;                       // full 4096 chunk for 0-1 writers!
                             else if (init_aw <= 7) eff_chunk = std::min<int64_t>(C, std::max<int64_t>(conc_chunk * 2, 2048));
-                            else eff_chunk = conc_chunk;                                 // 1024 chunk for 8+ writers!
+                            else eff_chunk = conc_hi_chunk > 0 ? std::min<int64_t>(C, conc_hi_chunk) : conc_chunk;   // 1024 chunk for 8+ writers (STRATA_CONC_HI_CHUNK overrides)
+                        }
+                        // STRATA_CONC_EVEN=1 (opt-in): the read's chunks evened out on the 256-token grid (the same chunk
+                        // count, no short tail): every chunk of a layer split's pipeline costs a stage's fixed MoE pass
+                        // (~60 ms a stage on 3x V100), so a 452-token tail costs nearly what a full chunk does
+                        if (conc_even && eff_chunk > 0) {
+                            const int64_t nr = b0 - q0;
+                            const int64_t k = (nr + eff_chunk - 1) / eff_chunk;
+                            if (k >= 2) eff_chunk = std::min<int64_t>(eff_chunk, ((nr + k - 1) / k + 255) / 256 * 256);
                         }
                         std::thread reader([&] {
                             conc_thread_cpus();
@@ -24769,7 +24785,42 @@ int main(int argc, char** argv) {
                             sl.checks.push_back(src_c);
                         }
                     };
-                    if (!sl.img) {
+                    // STRATA_SLOT_CKPT_MOVE_ALL=1 (opt-in, with the turn checkpoint moving): the other checkpoints on
+                    // this conversation's path move into the slot too (pinned ones are still copied).  The slot gave
+                    // them to the main session at its give-back (moved), and the main session's list is cleared at the
+                    // next give-back, so the copies were made once a turn and the originals dropped: a serialized cost
+                    // that grows with the chat's turns (88-124 ms a turn at 8 agentic turns on 3x V100).
+                    static const bool move_all_env = [] {
+                        const char* v = std::getenv("STRATA_SLOT_CKPT_MOVE_ALL");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
+                    if (!sl.img && move_all_env && move_best) {
+                        std::vector<ConvCheckpoint> keep;
+                        ConvCheckpoint best_c;
+                        bool have_best = false;
+                        const size_t best_len = best->ids.size();
+                        keep.reserve(checks.size());
+                        for (size_t i = 0; i < checks.size(); ++i) {
+                            ConvCheckpoint& c = checks[i];
+                            if (i == best_at) {
+                                best_c = std::move(c);
+                                have_best = true;
+                                continue;
+                            }
+                            const bool on_path = c.ids.size() != best_len && c.ids.size() < live.size() &&
+                                                 std::equal(c.ids.begin(), c.ids.end(), live.begin());
+                            if (!on_path) {
+                                keep.push_back(std::move(c));
+                            } else if (c.pinned) {
+                                push_ckpt_copy(c);
+                                keep.push_back(std::move(c));
+                            } else {
+                                sl.checks.push_back(std::move(c));
+                            }
+                        }
+                        if (have_best) sl.checks.push_back(std::move(best_c));
+                        checks = std::move(keep);
+                    } else if (!sl.img) {
                         // #6533: carry every checkpoint that prefixes this conversation (not only the longest) so a
                         // branching follow-up that diverges before the final turn can still resume from an earlier
                         // message-boundary or root checkpoint held by the slot.
