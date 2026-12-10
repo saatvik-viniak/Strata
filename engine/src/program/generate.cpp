@@ -22456,6 +22456,13 @@ int main(int argc, char** argv) {
                             const char* v = std::getenv("STRATA_CHAIN_MAX");
                             return (size_t) std::clamp(v != nullptr ? std::atoi(v) : 7, 1, 15);
                         }();
+                        // STRATA_CHAIN_COLD_MAX_TOKENS (default 0 = no cap): a cold turn longer than this is not chained - the
+                        // chain saves a read's fixed cost (~0.7 s), which only matters to short prompts, while every chained
+                        // turn's first token waits for the whole chain (a long prompt read on its own answers sooner)
+                        static const int64_t chain_cold_max = [] {
+                            const char* v = std::getenv("STRATA_CHAIN_COLD_MAX_TOKENS");
+                            return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 0;
+                        }();
                         auto chain_zero = [&](int s) {   // the slot's sessions on every stage, before a read from 0
                             park_slot(s);   // the conversation the slot holds, before this read overwrites it
                             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -22518,6 +22525,7 @@ int main(int argc, char** argv) {
                                 }
                                 if (from < 0 && chain_cold) cold = true;   // another conversation: parked, read from 0
                                 if (cold) from = 0;
+                                if (cold && chain_cold_max > 0 && want > chain_cold_max) { skip(c, "cold and over STRATA_CHAIN_COLD_MAX_TOKENS"); continue; }
                                 if (from < 0) {
                                     skip(c, ("holds another conversation (" + std::to_string(sl.ids.size()) + " tokens, " +
                                              std::to_string(sl.checks.size()) + " checkpoints)").c_str());
@@ -22637,6 +22645,7 @@ int main(int argc, char** argv) {
                                 if (!pref) { cold = true; from = 0; }   // another conversation: only a cold chain reads it
                             }
                             if (cold && !chain_cold) return false;
+                            if (cold && chain_cold_max > 0 && want > chain_cold_max) return false;
                             if (want - from < 16) return false;
                             if (use_mtp) {
                                 std::string de;
