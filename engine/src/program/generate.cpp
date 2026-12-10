@@ -22444,7 +22444,28 @@ int main(int argc, char** argv) {
                             const char* v = std::getenv("STRATA_CHAIN_LATE");
                             return v != nullptr && std::atoi(v) != 0;
                         }();
-                        chain_fs.reserve(8);
+                        // STRATA_CHAIN_COLD=1 (opt-in, with STRATA_CHAIN_READ): a waiting turn whose slot holds nothing (or
+                        // another conversation, parked first) is chained too, read from position 0 into the zeroed slot:
+                        // a burst's cold prompts go through one pipelined read instead of one read (and one pipeline
+                        // fill / drain) each.  STRATA_CHAIN_MAX (default 7, 1..15): how many turns one read chains.
+                        static const bool chain_cold = [] {
+                            const char* v = std::getenv("STRATA_CHAIN_COLD");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        static const size_t chain_max = [] {
+                            const char* v = std::getenv("STRATA_CHAIN_MAX");
+                            return (size_t) std::clamp(v != nullptr ? std::atoi(v) : 7, 1, 15);
+                        }();
+                        auto chain_zero = [&](int s) {   // the slot's sessions on every stage, before a read from 0
+                            park_slot(s);   // the conversation the slot holds, before this read overwrites it
+                            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                strata::core::session_zero(*bslot_ss[k][(size_t) s], g, nullptr, nullptr);
+                                cudaDeviceSynchronize();
+                            }
+                            bs[(size_t) s] = BSlot{};   // (it holds nothing until the read is done)
+                        };
+                        chain_fs.reserve(16);
                         std::deque<CoReq> late_co;
                         std::mutex chain_mu;
                         bool chain_closed = false, chain_mode = false;
@@ -22463,24 +22484,28 @@ int main(int argc, char** argv) {
                                 skips += (skips.empty() ? "" : "; ") + std::string("slot ") + std::to_string(c.slot) + ": " + why;
                             };
                             for (const CoReq& c : co_set) {
-                                if (chain_fs.size() >= 7) break;   // (Prefill::kChainMax sessions per chunk is the stage count, not this)
+                                if (chain_fs.size() >= chain_max) break;   // (Prefill::kChainMax sessions per chunk is the stage count, not this)
                                 if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot) { skip(c, "no such slot"); continue; }
                                 BSlot& sl = bs[(size_t) c.slot];
                                 if (sl.active) { skip(c, "decoding"); continue; }
                                 if (sl.partial) { skip(c, "holds a part-read prompt"); continue; }
-                                if (!sl.cached) { skip(c, "holds nothing"); continue; }
+                                bool cold = false;
+                                if (!sl.cached) {
+                                    if (!chain_cold) { skip(c, "holds nothing"); continue; }
+                                    cold = true;
+                                }
                                 bool dup = false;
                                 for (const ChainF& u : chain_fs) dup = dup || u.slot == c.slot;
                                 if (dup) continue;
                                 const int64_t want = (int64_t) c.ids.size() - 1;   // (the last token: its own first window)
                                 int64_t from = -1;
                                 const ConvCheckpoint* ck = nullptr;
-                                if ((int64_t) sl.ids.size() >= 2 && (int64_t) sl.ids.size() < want) {
+                                if (!cold && (int64_t) sl.ids.size() >= 2 && (int64_t) sl.ids.size() < want) {
                                     bool pref = true;
                                     for (size_t i = 0; i < sl.ids.size() && pref; ++i) pref = sl.ids[i] == (int32_t) c.ids[i];
                                     if (pref) from = (int64_t) sl.ids.size();
                                 }
-                                if (from < 0) {
+                                if (from < 0 && !cold) {
                                     for (const ConvCheckpoint& k : sl.checks) {
                                         if (k.imgs.empty() && k.ids.size() >= 2 && (int64_t) k.ids.size() < want &&
                                             k.stage_parts.size() == stages.size()) {
@@ -22491,6 +22516,8 @@ int main(int argc, char** argv) {
                                     }
                                     if (ck != nullptr) from = (int64_t) ck->ids.size();
                                 }
+                                if (from < 0 && chain_cold) cold = true;   // another conversation: parked, read from 0
+                                if (cold) from = 0;
                                 if (from < 0) {
                                     skip(c, ("holds another conversation (" + std::to_string(sl.ids.size()) + " tokens, " +
                                              std::to_string(sl.checks.size()) + " checkpoints)").c_str());
@@ -22506,7 +22533,9 @@ int main(int argc, char** argv) {
                                         continue;
                                     }
                                 }
-                                if (ck != nullptr) {
+                                if (cold) {
+                                    chain_zero(c.slot);
+                                } else if (ck != nullptr) {
                                     bool ok = true;
                                     for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
                                         const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
@@ -22525,9 +22554,12 @@ int main(int argc, char** argv) {
                                         continue;
                                     }
                                 }
-                                // the PLE's two tokens before the read, from the ids themselves
-                                bslot_ss[0][(size_t) c.slot]->ple_prev[0] = (int32_t) c.ids[(size_t) from - 2];
-                                bslot_ss[0][(size_t) c.slot]->ple_prev[1] = (int32_t) c.ids[(size_t) from - 1];
+                                // the PLE's two tokens before the read, from the ids themselves (a read from 0: session_zero's nulls)
+                                if (from >= 2) {
+                                    bslot_ss[0][(size_t) c.slot]->ple_prev[0] = (int32_t) c.ids[(size_t) from - 2];
+                                    bslot_ss[0][(size_t) c.slot]->ple_prev[1] = (int32_t) c.ids[(size_t) from - 1];
+                                }
+                                if (cold) bs[(size_t) c.slot].cvec = want_cvec;
                                 ChainF f{c.slot, &c, ck, from, want - from, 0};
                                 if (base_chunk > 0) {
                                     f.chunk = base_chunk;
@@ -22591,22 +22623,33 @@ int main(int argc, char** argv) {
                             if (cr.slot < 0 || cr.slot >= (int) bs.size() || cr.ids.size() < 3 || cr.slot == admit_slot) return false;
                             {
                                 std::lock_guard<std::mutex> lk(chain_mu);
-                                if (chain_closed || chain_fs.size() >= 7) return false;
+                                if (chain_closed || chain_fs.size() >= chain_max) return false;
                                 for (const ChainF& u : chain_fs) if (u.slot == cr.slot) return false;
                             }
                             BSlot& sl = bs[(size_t) cr.slot];
-                            if (sl.active || sl.partial || !sl.cached) return false;
+                            if (sl.active || sl.partial) return false;
                             const int64_t want = (int64_t) cr.ids.size() - 1;
-                            const int64_t from = (int64_t) sl.ids.size();
-                            if (from < 2 || from >= want || want - from < 16) return false;
-                            for (int64_t i = 0; i < from; ++i) if (sl.ids[(size_t) i] != (int32_t) cr.ids[(size_t) i]) return false;
+                            bool cold = !sl.cached;
+                            int64_t from = cold ? 0 : (int64_t) sl.ids.size();
+                            if (!cold) {
+                                bool pref = from >= 2 && from < want;
+                                for (int64_t i = 0; pref && i < from; ++i) pref = sl.ids[(size_t) i] == (int32_t) cr.ids[(size_t) i];
+                                if (!pref) { cold = true; from = 0; }   // another conversation: only a cold chain reads it
+                            }
+                            if (cold && !chain_cold) return false;
+                            if (want - from < 16) return false;
                             if (use_mtp) {
                                 std::string de;
                                 const strata::core::OnDevice on_d(slot_mtp[(size_t) cr.slot]->device());
                                 if (!slot_mtp[(size_t) cr.slot]->idle(de)) return false;
                             }
-                            bslot_ss[0][(size_t) cr.slot]->ple_prev[0] = (int32_t) cr.ids[(size_t) from - 2];
-                            bslot_ss[0][(size_t) cr.slot]->ple_prev[1] = (int32_t) cr.ids[(size_t) from - 1];
+                            if (cold) {
+                                chain_zero(cr.slot);
+                                bs[(size_t) cr.slot].cvec = want_cvec;
+                            } else {
+                                bslot_ss[0][(size_t) cr.slot]->ple_prev[0] = (int32_t) cr.ids[(size_t) from - 2];
+                                bslot_ss[0][(size_t) cr.slot]->ple_prev[1] = (int32_t) cr.ids[(size_t) from - 1];
+                            }
                             late_co.push_back(std::move(cr));
                             ChainF f{late_co.back().slot, &late_co.back(), nullptr, from, want - from, 0};
                             if (chain_base > 0) {
@@ -22616,7 +22659,7 @@ int main(int argc, char** argv) {
                             }
                             {
                                 std::lock_guard<std::mutex> lk(chain_mu);
-                                if (chain_closed || chain_fs.size() >= 7) { late_co.pop_back(); return false; }
+                                if (chain_closed || chain_fs.size() >= chain_max) { late_co.pop_back(); return false; }
                                 chain_fs.push_back(f);
                                 chain_pub.store(chain_fs.size(), std::memory_order_release);
                             }
