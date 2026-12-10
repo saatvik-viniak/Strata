@@ -22236,12 +22236,18 @@ int main(int argc, char** argv) {
                             if (want_yield.load(std::memory_order_acquire) >= 0) return true;
                             const int aw = conc_active_writers.load(std::memory_order_acquire);
                             int eff_yield = 0;
+                            // STRATA_CONC_HI_YIELD_MS=N (opt-in, with STRATA_CONC_ADAPTIVE): the yield at 8+ writers (default
+                            // STRATA_CONC_YIELD_MS); the 2-7 writer tiers keep their fractions of STRATA_CONC_YIELD_MS
+                            static const int conc_hi_yield = [] {
+                                const char* v = std::getenv("STRATA_CONC_HI_YIELD_MS");
+                                return v != nullptr ? std::max(0, std::atoi(v)) : -1;
+                            }();
                             if (conc_yield_ms > 0 && aw > 0) {
                                 if (!conc_adaptive) eff_yield = conc_yield_ms;
                                 else if (aw <= 1) eff_yield = 0;
                                 else if (aw <= 4) eff_yield = conc_yield_ms / 3;
                                 else if (aw <= 7) eff_yield = conc_yield_ms / 2;
-                                else eff_yield = conc_yield_ms;
+                                else eff_yield = conc_hi_yield >= 0 ? conc_hi_yield : conc_yield_ms;
                             }
                             if (eff_yield > 0) {
                                 // Sleep in short 5ms slices so BYIELD / cancel / decoder completion wake promptly
