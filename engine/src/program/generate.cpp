@@ -18499,7 +18499,12 @@ int main(int argc, char** argv) {
                                  "rows, the prompt lookup's drafts where they promise more than the draft layer's\n",
                          pmtp_rows_per_slot);
         }
-        strata::spec::DraftPolicy bpolicy(std::max(2, pm_adaptive ? std::max(pmtp_rows_per_slot, 1 + pm_max_drafts) : pmtp_rows_per_slot));
+        static const int lk_rows_env = [] {   // STRATA_PIPED_LOOKUP_ROWS (see pmtp_plan)
+            const char* v = std::getenv("STRATA_PIPED_LOOKUP_ROWS");
+            return v != nullptr ? std::clamp(std::atoi(v), 0, (int) strata::kernels::kVerifyNarrowT) : 0;
+        }();
+        strata::spec::DraftPolicy bpolicy(std::max({2, pm_adaptive ? std::max(pmtp_rows_per_slot, 1 + pm_max_drafts) : pmtp_rows_per_slot,
+                                                    lk_rows_env}));
         bpolicy.set_robust(true);   // (a round that waited for something else counts little, it does not price a size out)
         int64_t bt_lk_windows = 0, bt_lk_drafts = 0, bt_lk_ok = 0;
         // STRATA_SLOT_READ: prompt rows the slots read themselves, turns read, windows sent ahead through an idle group
@@ -18507,6 +18512,7 @@ int main(int argc, char** argv) {
         int rd_ck_pending = 0;                      // ... and slots whose read stands at its turn boundary (rd_ck_due)
         // The drafts of slot b's next window (sl.w_n, sl.w_lk).  1: decided; 0: its chain is still drafting and the
         // lookup has nothing better, so another group goes first; -1: an error.
+        const int pm_drafter_rows_v = pm_drafter_rows();
         auto pmtp_plan = [&](int b) -> int {
             BSlot& sl = bs[(size_t) b];
             if (!sl.active) return 1;
@@ -18538,23 +18544,34 @@ int main(int argc, char** argv) {
             const int dr = pmtp_poll_draft(b, false);
             if (dr < 0) return -1;
             int dyn_slot_rows = pmtp_rows_per_slot;
-            if (pm_adaptive) {
+            int grp_act = 0;
+            if (pm_adaptive || lk_rows_env > 0) {
                 const int gi = b / GS;
-                int grp_act = 0;
                 for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) ++grp_act;
-                if (grp_act > 0)
-                    dyn_slot_rows = std::min(1 + pm_max_drafts, std::max(pmtp_rows_per_slot, pmtp_group_cap / grp_act));
             }
-            const int room = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
-                dyn_slot_rows - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
-                                                     o.max_context - sl.p - 2)));
+            if (pm_adaptive && grp_act > 0)
+                dyn_slot_rows = std::min(1 + pm_max_drafts, std::max(pmtp_rows_per_slot, pmtp_group_cap / grp_act));
+            // STRATA_PIPED_LOOKUP_ROWS=N (opt-in): a lookup window may take up to N rows of its group's window (the
+            // rows the group's other active slots leave, and what the slot's drafter catches up in one round), past
+            // the draft layer's cap: agentic turns repeat tool output, the lookup's drafts are kept ~97% of the time
+            int lk_slot_rows = dyn_slot_rows;
+            if (lk_rows_env > dyn_slot_rows && grp_act > 0)
+                lk_slot_rows = std::max(dyn_slot_rows, std::min({lk_rows_env, pm_drafter_rows_v, pmtp_group_cap / grp_act,
+                                                                 (int) strata::kernels::kVerifyNarrowT}));
+            auto room_of = [&](int rows) -> int {
+                return sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
+                    rows - 1, std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
+                                                o.max_context - sl.p - 2)));
+            };
+            const int room = room_of(dyn_slot_rows);
+            const int room_lk = room_of(lk_slot_rows);
             const int nd = dr == 1 && sl.draft_ready ? std::min(sl.n_drafts, room) : 0;
             if (plk && sl.lk_at != sl.p) {   // asked once a position (this runs every turn of the pump while it waits)
                 sl.lk_at = sl.p;
-                sl.lk_n = room > 0 ? slot_sfx[(size_t) b].propose(dyn_slot_rows - 1, sl.lk_tok.data()) : 0;
+                sl.lk_n = room_lk > 0 ? slot_sfx[(size_t) b].propose(lk_slot_rows - 1, sl.lk_tok.data()) : 0;
                 sl.lk_m = slot_sfx[(size_t) b].last_match();
             }
-            const int k = plk ? std::min(sl.lk_n, room) : 0;
+            const int k = plk ? std::min(sl.lk_n, room_lk) : 0;
             if (k > 0) {
                 // against the draft layer's window: the one in hand, or - its chain still running - the one it usually has
                 const strata::spec::DraftPolicy::Pick pk =
@@ -19088,7 +19105,9 @@ int main(int argc, char** argv) {
                             G.pos[G.S] = sl.p;
                             ++G.S;
                             // its drafts, as pmtp_plan decided them just above: the lookup's or the draft layer's
-                            const int max_d_here = pm_adaptive ? std::min(pm_max_drafts, std::max(0, dec_budget - 1)) : pmtp_rows_per_slot - 1;
+                            const int d_cap = sl.w_lk && lk_rows_env > 0 ? std::max(pm_max_drafts, std::min(lk_rows_env, pm_drafter_rows_v) - 1)
+                                                                         : pm_max_drafts;   // (STRATA_PIPED_LOOKUP_ROWS)
+                            const int max_d_here = pm_adaptive ? std::min(d_cap, std::max(0, dec_budget - 1)) : pmtp_rows_per_slot - 1;
                             const int nd = sl.stop ? 0 : (int) std::max<int64_t>(0, std::min<int64_t>(
                                 std::min(sl.w_n, max_d_here),
                                 std::min<int64_t>(strata::core::slot_cap(sl.max_new, sl.hold) - sl.produced - 1,
@@ -22416,11 +22435,28 @@ int main(int argc, char** argv) {
                         std::vector<ChainF> chain_fs;
                         size_t chain_ran = 0;
                         bool chain_ok = true;
+                        // STRATA_CHAIN_LATE=1 (opt-in, with STRATA_CHAIN_READ): a BCO that comes WHILE this read runs (the
+                        // server sends one for a turn that started waiting meanwhile) joins the chain if the reader has not
+                        // finished it yet: the slot must hold the conversation itself (no checkpoint restore mid-read).
+                        // chain_fs never reallocates (reserved; at most 7); the reader takes entries under chain_mu and
+                        // closes the chain there, so a BCO after that waits for the next BGEN as before.
+                        static const bool chain_late = [] {
+                            const char* v = std::getenv("STRATA_CHAIN_LATE");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        chain_fs.reserve(8);
+                        std::deque<CoReq> late_co;
+                        std::mutex chain_mu;
+                        bool chain_closed = false, chain_mode = false;
+                        std::atomic<size_t> chain_pub{0};
+                        int64_t chain_base = 0;
+                        int chain_late_n = 0;
                         if (q0 == a0) co_chain_tried = true;
-                        if (chain_read && !co_prepared && !planned && q0 == a0 && !co_set.empty() && req_imgs.empty() &&
+                        if (chain_read && !co_prepared && !planned && q0 == a0 && (!co_set.empty() || chain_late) && req_imgs.empty() &&
                             !stages.empty() && (!use_mtp || (batch_mtp && slot_mtp.size() == bs.size()))) {
                             const auto tch = Clock::now();
                             const int64_t base_chunk = conc_chunk > 0 && conc_chunk < C && init_aw > 0 ? eff_chunk : 0;
+                            chain_base = base_chunk;
                             int64_t chain_tokens = 0;
                             std::string skips;   // why a waiting turn is not chained (one line per read, below)
                             auto skip = [&](const CoReq& c, const char* why) {
@@ -22503,6 +22539,8 @@ int main(int argc, char** argv) {
                             }
                             if (!skips.empty())
                                 std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: not chained: %s\n", skips.c_str());
+                            chain_pub.store(chain_fs.size(), std::memory_order_release);
+                            chain_mode = !chain_fs.empty() || chain_late;
                             if (!chain_fs.empty()) {
                                 std::string who;
                                 for (const ChainF& f : chain_fs)
@@ -22512,8 +22550,10 @@ int main(int argc, char** argv) {
                                                      "chained behind this read's %lld (set up in %.1f ms)\n",
                                              chain_fs.size(), (long long) chain_tokens, who.c_str(), (long long) (b0 - q0),
                                              std::chrono::duration<double, std::milli>(Clock::now() - tch).count());
+                            }
+                            if (chain_mode) {
                                 chain_chunk = [&](int tag, const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
-                                    if (tag < 1 || tag > (int) chain_fs.size()) { ce = "a chained chunk without its turn"; return false; }
+                                    if (tag < 1 || (size_t) tag > chain_pub.load(std::memory_order_acquire)) { ce = "a chained chunk without its turn"; return false; }
                                     if (!use_mtp) return true;
                                     const ChainF& f = chain_fs[(size_t) tag - 1];
                                     std::vector<int32_t> nxt((size_t) T);
@@ -22536,6 +22576,55 @@ int main(int argc, char** argv) {
                                 };
                             }
                         }
+                        auto late_join = [&](const std::string& line) -> bool {
+                            CoReq cr;
+                            char* e1 = nullptr;
+                            cr.slot = (int) std::strtol(line.c_str() + 4, &e1, 10);
+                            for (const char* q = e1; q != nullptr && *q != '\0';) {
+                                while (*q == ' ' || *q == ',') ++q;
+                                if (*q == '\0') break;
+                                char* e2 = nullptr;
+                                cr.ids.push_back((int64_t) std::strtoll(q, &e2, 10));
+                                if (e2 == q) { cr.ids.clear(); break; }
+                                q = e2;
+                            }
+                            if (cr.slot < 0 || cr.slot >= (int) bs.size() || cr.ids.size() < 3 || cr.slot == admit_slot) return false;
+                            {
+                                std::lock_guard<std::mutex> lk(chain_mu);
+                                if (chain_closed || chain_fs.size() >= 7) return false;
+                                for (const ChainF& u : chain_fs) if (u.slot == cr.slot) return false;
+                            }
+                            BSlot& sl = bs[(size_t) cr.slot];
+                            if (sl.active || sl.partial || !sl.cached) return false;
+                            const int64_t want = (int64_t) cr.ids.size() - 1;
+                            const int64_t from = (int64_t) sl.ids.size();
+                            if (from < 2 || from >= want || want - from < 16) return false;
+                            for (int64_t i = 0; i < from; ++i) if (sl.ids[(size_t) i] != (int32_t) cr.ids[(size_t) i]) return false;
+                            if (use_mtp) {
+                                std::string de;
+                                const strata::core::OnDevice on_d(slot_mtp[(size_t) cr.slot]->device());
+                                if (!slot_mtp[(size_t) cr.slot]->idle(de)) return false;
+                            }
+                            bslot_ss[0][(size_t) cr.slot]->ple_prev[0] = (int32_t) cr.ids[(size_t) from - 2];
+                            bslot_ss[0][(size_t) cr.slot]->ple_prev[1] = (int32_t) cr.ids[(size_t) from - 1];
+                            late_co.push_back(std::move(cr));
+                            ChainF f{late_co.back().slot, &late_co.back(), nullptr, from, want - from, 0};
+                            if (chain_base > 0) {
+                                f.chunk = chain_base;
+                                const int64_t k = (f.n + chain_base - 1) / chain_base;
+                                if (conc_even && k >= 2) f.chunk = std::min<int64_t>(chain_base, ((f.n + k - 1) / k + 255) / 256 * 256);
+                            }
+                            {
+                                std::lock_guard<std::mutex> lk(chain_mu);
+                                if (chain_closed || chain_fs.size() >= 7) { late_co.pop_back(); return false; }
+                                chain_fs.push_back(f);
+                                chain_pub.store(chain_fs.size(), std::memory_order_release);
+                            }
+                            ++chain_late_n;
+                            std::fprintf(stderr, "strata batch: STRATA_CHAIN_LATE: slot %d's turn (%lld tokens) joined the running read\n",
+                                         f.slot, (long long) f.n);
+                            return true;
+                        };
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -22550,7 +22639,7 @@ int main(int argc, char** argv) {
                                         sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                             think_before(q0));
 #endif
-                                    if (chain_fs.empty()) {
+                                    if (!chain_mode) {
                                         read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
                                     } else {
                                         read_ok = sp.run_segment(ids.data() + q0, b0 - q0, q0, read_err);
@@ -22558,8 +22647,13 @@ int main(int argc, char** argv) {
                                             // the chained turns: the yield's sleep between chunks stays, a give-way does not
                                             std::function<bool()> lead_stop = sp.stop_at_chunk;
                                             sp.stop_at_chunk = [&lead_stop] { if (lead_stop) (void) lead_stop(); return false; };
-                                            for (size_t i = 0; i < chain_fs.size() && read_ok; ++i) {
-                                                const ChainF& f = chain_fs[i];
+                                            for (size_t i = 0; read_ok; ++i) {
+                                                ChainF f;
+                                                {
+                                                    std::lock_guard<std::mutex> lk(chain_mu);
+                                                    if (i >= chain_fs.size()) { chain_closed = true; break; }
+                                                    f = chain_fs[i];
+                                                }
                                                 if (f.chunk > 0 && f.chunk < C) sp.force_chunk(f.chunk, false, true);
                                                 std::vector<strata::core::SessionState*> css;
                                                 for (size_t k = 0; k < bslot_ss.size(); ++k) css.push_back(bslot_ss[k][(size_t) f.slot].get());
@@ -22569,6 +22663,10 @@ int main(int argc, char** argv) {
                                             }
                                             sp.set_chain({}, 0);
                                             sp.stop_at_chunk = lead_stop;
+                                        }
+                                        {
+                                            std::lock_guard<std::mutex> lk(chain_mu);
+                                            chain_closed = true;
                                         }
                                         std::string de;
                                         if (!sp.drain(de) && read_ok) {
@@ -22620,6 +22718,8 @@ int main(int argc, char** argv) {
                                 } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
                                     want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
                                     it = in_lines.erase(it);
+                                } else if (chain_mode && chain_late && it->rfind("BCO ", 0) == 0 && late_join(*it)) {
+                                    it = in_lines.erase(it);
                                 } else {
                                     ++it;
                                 }
@@ -22629,6 +22729,9 @@ int main(int argc, char** argv) {
                         reader.join();   // (a failed window leaves the read to finish: it is not stopped mid-run)
                         sp.stop_at_chunk = nullptr;
                         in_prompt_read = false;
+                        if (chain_mode) chain_chunk = nullptr;   // (it names this round's locals)
+                        if (chain_late_n > 0)
+                            std::fprintf(stderr, "strata batch: STRATA_CHAIN_LATE: %d turn(s) joined this read late\n", chain_late_n);
                         if (!pump_ok || !pipe_drain()) {
                             batch_fatal = true;
                             e = "a pipelined batch window failed";
