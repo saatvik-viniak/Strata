@@ -1410,4 +1410,38 @@ void kv_seal4_dequant_pool(const KvSeal4State& st, uint16_t* k_out, uint16_t* v_
         k_out, v_out, n_cells, nkv, hd);
 }
 
+
+// The same dequantization with the streamed state's host mirror brought up by ONE DMA first: the sealed blocks
+// [0, ceil(n_cells/16)) of K and V go host -> `scratch` (cudaMemcpyAsync on `stream`, after the append that wrote
+// them), and the kernel reads them there instead of over PCIe in 64-byte zero-copy loads (~2.4 GB/s measured on
+// 3x V100 under load, 4.7-5.2 ms a QSA layer a chunk).  Returns false (nothing queued) when the state has no host
+// mirror or `scratch` is too small; the caller then runs kv_seal4_dequant_pool as before.
+bool kv_seal4_dequant_pool_dma(const KvSeal4State& st, uint16_t* k_out, uint16_t* v_out, int n_cells, int nkv, int hd,
+                               void* scratch, size_t scratch_bytes, void* stream) {
+    if (n_cells <= 0 || hd != 256 || !k_out || !v_out || st.host_k_seal == nullptr || st.host_v_seal == nullptr ||
+        scratch == nullptr)
+        return false;
+    const int nhalf = hd / 128;
+    const size_t nblk = (size_t) ((n_cells + kSealBlockToks - 1) / kSealBlockToks);
+    const size_t bytes = nblk * (size_t) nkv * (size_t) nhalf * sizeof(SealBlock4);
+    const size_t off = (bytes + 255) & ~(size_t) 255;
+    if (2 * off > scratch_bytes) return false;
+    uint8_t* dk = (uint8_t*) scratch;
+    uint8_t* dv = dk + off;
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (cudaMemcpyAsync(dk, st.host_k_seal, bytes, cudaMemcpyDefault, cs) != cudaSuccess ||
+        cudaMemcpyAsync(dv, st.host_v_seal, bytes, cudaMemcpyDefault, cs) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int tasks = n_cells * nkv * nhalf * 2;
+    const int warps = (tasks + 3) / 4;
+    const int blocks = std::min(4096, (warps + 3) / 4);
+    k_seal_dequant_pool<<<blocks, 128, 0, cs>>>(
+        st.k_seal, st.v_seal, dk, dv, st.page_table,
+        st.k_sink, st.v_sink, st.k_ring, st.v_ring, st.sealed_until,
+        k_out, v_out, n_cells, nkv, hd);
+    return true;
+}
+
 }  // namespace strata::kernels

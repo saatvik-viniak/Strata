@@ -2923,6 +2923,24 @@ static bool pcie_auto_split_ok() {
 
 /// 0.1.44: the pipelined decode puts the drafter on the first stage's card by default where it was measured (gfx12; the HIP builds
 /// only).  STRATA_MTP_STAGE0=0 / 1 decides either way.
+// STRATA_PROMPT_PRIO_HI=1 (opt-in): the main stream and each layer-split stage's stream - the prompt path's compute
+// stream (Prefill::init takes it), the admission's checkpoints and slot copies - at the device's highest priority,
+// so a prompt read beside the batch windows (STRATA_PIPED_CONCURRENT) is dispatched ahead of the windows' queued
+// blocks: the serialized admission line is the agentic loop's critical path.  Unset: the default priority, as before.
+static cudaError_t prompt_stream_create(cudaStream_t* s) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    static const bool hi = [] { const char* v = std::getenv("STRATA_PROMPT_PRIO_HI"); return v != nullptr && std::atoi(v) != 0; }();
+    int lo = 0, top = 0;
+    if (hi && cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess && lo != top) {
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "strata generate: STRATA_PROMPT_PRIO_HI: prompt/stage streams at priority %d (range %d..%d)\n", top, lo, top); }
+        if (cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, top) == cudaSuccess) return cudaSuccess;
+        (void) cudaGetLastError();   // (only the failed priority call's error)
+    }
+#endif
+    return cudaStreamCreateWithFlags(s, cudaStreamNonBlocking);
+}
+
 [[maybe_unused]] static bool mtp_first_default_on() {
 #if defined(STRATA_USE_HIP)
     return decode_defaults_arch_ok();
@@ -6476,7 +6494,7 @@ int main(int argc, char** argv) {
     // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
     // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
     cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    if (prompt_stream_create(&main_stream) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: cannot create the main stream\n");
         return 1;
     }
@@ -7022,7 +7040,7 @@ int main(int argc, char** argv) {
         // THE SESSION AND THE HEAD WAIT FOR THE SPLIT SEARCH.  `session_bytes` prices a stage's session by its
         // LAYER RANGE (the carve - every stage used to hold all 48 layers' state whatever it ran), so the
         // sessions are allocated after the search below has set `st.lb`/`st.le`; the last stage's head follows.
-        if (cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) != cudaSuccess ||
+        if (prompt_stream_create(&st.stream) != cudaSuccess ||
             cudaStreamCreateWithFlags(&st.adapt_stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&st.adapt_ev, cudaEventDisableTiming) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: its streams failed\n", st.dev);

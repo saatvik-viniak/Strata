@@ -1814,6 +1814,24 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
 }
+// Seal4 streamed: the prefix [0, n_cells) dequantized into the FP16 staging pool.  STRATA_SEAL_POOL_DMA=1 (opt-in): the
+// host mirror's sealed blocks come up by one DMA into the staging V pool's unused tail first (the pool is sized for the
+// whole context; the dequantized rows fill only its front), so the kernel reads VRAM, not 64-byte zero-copy loads over
+// PCIe.  Falls back to the plain form when the tail is too small.
+void seal_dequant_stage(const core::QsaState& st, const strata::kernels::KvHostPools& stage, int64_t n_cells, int nkv,
+                        int hd, cudaStream_t cs) {
+    static const bool dma = [] { const char* v = std::getenv("STRATA_SEAL_POOL_DMA"); return v != nullptr && std::atoi(v) != 0; }();
+    if (dma && st.n_pages > 0) {
+        const size_t cap = (size_t) st.n_pages * strata::kernels::kSealBlockToks * (size_t) nkv * (size_t) hd;   // elems a pool
+        const size_t used = (((size_t) n_cells + 3) & ~(size_t) 3) * (size_t) nkv * (size_t) hd;
+        const size_t start = (used + 127) & ~(size_t) 127;
+        if (start < cap &&
+            strata::kernels::kv_seal4_dequant_pool_dma(st.seal, stage.k_pool, stage.v_pool, (int) n_cells, nkv, hd,
+                                                       (void*) (stage.v_pool + start), (cap - start) * sizeof(uint16_t), cs))
+            return;
+    }
+    strata::kernels::kv_seal4_dequant_pool(st.seal, stage.k_pool, stage.v_pool, (int) n_cells, nkv, hd, cs);
+}
 strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table) {
     strata::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
@@ -5582,8 +5600,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // query instead of dequantizing per tile (measured profile: unstaged 1,160 tok/s,
                             // DMA-staged mode-5 5,192 tok/s with qsa-attn still 38% - the dequant was the
                             // remaining cost; this removes it from the per-query path entirely).
-                            strata::kernels::kv_seal4_dequant_pool(st.seal, m.stage.k_pool, m.stage.v_pool,
-                                                                   (int) (p0 + T), kNKv, kHeadDim, m.cs);
+                            seal_dequant_stage(st, m.stage, p0 + T, kNKv, kHeadDim, m.cs);
                         }
                     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         // streamed: each half writes its part of the host copy and of the staging pool
@@ -9906,8 +9923,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                         if (st.kv_seal) {
                             strata::kernels::kv_seal4_append_host(st.seal, m.Kc, m.Vc, (int) T, (int) p0, kNKv, kHeadDim, cs);
                             if (st.kv_mode == 1) {
-                                strata::kernels::kv_seal4_dequant_pool(st.seal, m.stage.k_pool, m.stage.v_pool,
-                                                                       (int) (p0 + T), kNKv, kHeadDim, cs);
+                                seal_dequant_stage(st, m.stage, p0 + T, kNKv, kHeadDim, cs);
                             }
                         } else if (st.kv_hybrid) {
                             // streamed: each half writes its part of the host copy and of the staging pool

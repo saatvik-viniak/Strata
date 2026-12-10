@@ -136,6 +136,9 @@ inline constexpr size_t kv_seal4_attn_scratch_floats(int N, int nh, int hd) {
 // Dequantize cells [0, n_cells) into an FP16 pool ([page4][kvh][cell%4][hd]) so the existing Volta prompt
 // kernel (mode 0) can attend over a whole staged prefix without per-query dequantization (prefill path).
 void kv_seal4_dequant_pool(const KvSeal4State& st, uint16_t* k_out, uint16_t* v_out, int n_cells, int nkv, int hd, void* stream);
+// kv_seal4_dequant_pool with the host mirror DMA-copied into `scratch` (device) first; false = not taken (see kv_seal4.cu).
+bool kv_seal4_dequant_pool_dma(const KvSeal4State& st, uint16_t* k_out, uint16_t* v_out, int n_cells, int nkv, int hd,
+                               void* scratch, size_t scratch_bytes, void* stream);
 
 // Fused QSA attention over sealed KV (N=1 decode split-K, N=1..16 verify, N<=max_n prefill).
 // `sel_ids` is [N][cap], `steps` is [N][step_stride] (kStepPos=0, kStepNKv=1, kStepWidth=3).
