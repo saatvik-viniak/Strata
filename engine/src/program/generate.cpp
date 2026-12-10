@@ -15499,7 +15499,14 @@ int main(int argc, char** argv) {
             const char* v = std::getenv("STRATA_BGEN_SKIP_MTP");
             return v != nullptr && std::atoi(v) != 0;
         }();
+        // STRATA_CHAIN_READ: set while a read chains waiting turns behind it (the reader below); a chunk of a chained turn
+        // (its tag > 0 on the stage that reports it) goes here instead: that slot's drafter K/V, nothing else
+        std::function<bool(int, const float*, int64_t, int64_t, std::string&)> chain_chunk;
         sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
+            if (chain_chunk) {
+                const int tag = (multi_gpu ? stages.back()->sp : sp).chain_tag();
+                if (tag > 0) return chain_chunk(tag, R_rows, T, p0, e);
+            }
             const bool chunk_mtp = use_mtp && !(bgen_skip_mtp && admit_slot >= 0 && !batch_mtp);
             // KVA: a chunk the late layers did not compute has no real final rows: its draft cells are neither built
             // nor read (the floor rises before the cells are built, so they are skipped)
@@ -15603,6 +15610,7 @@ int main(int argc, char** argv) {
                 strata::prefill::Prefill& stage_sp = i == 0 ? sp : stages[i - 1]->sp;
                 strata::core::SessionState& stage_ss = i == 0 ? ss : stages[i - 1]->ss;
                 stage_sp.on_stage_chunk = [&, i](int64_t done, std::string& e) -> bool {
+                    if ((i == 0 ? sp : stages[i - 1]->sp).chain_tag() > 0) return true;   // a chained turn's chunk: no parts
                     if (o.prompt_cache <= 0 || o.prompt_cache_every <= 0 || done < part_next[i]) return true;
                     part_next[i] = strata::core::next_periodic_checkpoint(pp_check_anchor, done, o.prompt_cache_every);
                     ConvCheckpoint part;   // this stage's state at `done` (its stream is synchronized)
@@ -22371,6 +22379,128 @@ int main(int argc, char** argv) {
                             const int64_t k = (nr + eff_chunk - 1) / eff_chunk;
                             if (k >= 2) eff_chunk = std::min<int64_t>(eff_chunk, ((nr + k - 1) / k + 255) / 256 * 256);
                         }
+                        // STRATA_CHAIN_READ=1 (opt-in): waiting turns the server sent as BCO (STRATA_COALESCE_PREFILL) whose
+                        // slot holds their conversation - its ids, or one of its checkpoints, a prefix of the new prompt -
+                        // are read right after this one through the SAME chunk pipeline, each straight into its own slot's
+                        // sessions (Prefill::set_chain): a later stage finishes one prompt's last chunks while the first
+                        // stage starts the next, so the chained turns pay no pipeline fill / drain and no slot copies.  Each
+                        // chained chunk feeds that slot's drafter K/V (chain_chunk); no checkpoints are taken for them.
+                        // The slot then holds the prompt minus its last token (BCOK), and the turn's own admission reads
+                        // that one token in its windows.  Checkpoints are restored here, on this thread, nothing in flight.
+                        static const bool chain_read = [] {
+                            const char* v = std::getenv("STRATA_CHAIN_READ");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        struct ChainF { int slot; const CoReq* c; const ConvCheckpoint* ck; int64_t from, n, chunk; };
+                        std::vector<ChainF> chain_fs;
+                        size_t chain_ran = 0;
+                        bool chain_ok = true;
+                        if (chain_read && !co_prepared && !planned && q0 == a0 && !co_set.empty() && req_imgs.empty() &&
+                            !stages.empty() && (!use_mtp || (batch_mtp && slot_mtp.size() == bs.size()))) {
+                            const auto tch = Clock::now();
+                            const int64_t base_chunk = conc_chunk > 0 && conc_chunk < C && init_aw > 0 ? eff_chunk : 0;
+                            int64_t chain_tokens = 0;
+                            for (const CoReq& c : co_set) {
+                                if (chain_fs.size() >= 7) break;   // (Prefill::kChainMax sessions per chunk is the stage count, not this)
+                                if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot) continue;
+                                BSlot& sl = bs[(size_t) c.slot];
+                                if (sl.active || sl.partial || !sl.cached) continue;
+                                bool dup = false;
+                                for (const ChainF& u : chain_fs) dup = dup || u.slot == c.slot;
+                                if (dup) continue;
+                                const int64_t want = (int64_t) c.ids.size() - 1;   // (the last token: its own first window)
+                                int64_t from = -1;
+                                const ConvCheckpoint* ck = nullptr;
+                                if ((int64_t) sl.ids.size() >= 2 && (int64_t) sl.ids.size() < want) {
+                                    bool pref = true;
+                                    for (size_t i = 0; i < sl.ids.size() && pref; ++i) pref = sl.ids[i] == (int32_t) c.ids[i];
+                                    if (pref) from = (int64_t) sl.ids.size();
+                                }
+                                if (from < 0) {
+                                    for (const ConvCheckpoint& k : sl.checks) {
+                                        if (k.imgs.empty() && k.ids.size() >= 2 && (int64_t) k.ids.size() < want &&
+                                            k.stage_parts.size() == stages.size()) {
+                                            bool pref = true;
+                                            for (size_t i = 0; i < k.ids.size() && pref; ++i) pref = k.ids[i] == (int32_t) c.ids[i];
+                                            if (pref && (ck == nullptr || k.ids.size() > ck->ids.size())) ck = &k;
+                                        }
+                                    }
+                                    if (ck != nullptr) from = (int64_t) ck->ids.size();
+                                }
+                                if (from < 0 || want - from < 16) continue;
+                                std::string de;
+                                if (use_mtp) {
+                                    const strata::core::OnDevice on_d(slot_mtp[(size_t) c.slot]->device());
+                                    if (!slot_mtp[(size_t) c.slot]->idle(de)) {
+                                        std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: slot %d's drafter is not ready (%s); "
+                                                             "it reads its turn later\n", c.slot, de.c_str());
+                                        continue;
+                                    }
+                                }
+                                if (ck != nullptr) {
+                                    bool ok = true;
+                                    for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
+                                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                        ok = cudaDeviceSynchronize() == cudaSuccess &&
+                                             checkpoint_restore(k == 0 ? *ck : ck->stage_parts[k - 1], *bslot_ss[k][(size_t) c.slot], g);
+                                    }
+                                    if (!ok) {
+                                        std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: restoring slot %d's checkpoint failed; "
+                                                             "clearing the slot\n", c.slot);
+                                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                            strata::core::session_zero(*bslot_ss[k][(size_t) c.slot], g, nullptr, nullptr);
+                                            cudaDeviceSynchronize();
+                                        }
+                                        bs[(size_t) c.slot] = BSlot{};
+                                        continue;
+                                    }
+                                }
+                                // the PLE's two tokens before the read, from the ids themselves
+                                bslot_ss[0][(size_t) c.slot]->ple_prev[0] = (int32_t) c.ids[(size_t) from - 2];
+                                bslot_ss[0][(size_t) c.slot]->ple_prev[1] = (int32_t) c.ids[(size_t) from - 1];
+                                ChainF f{c.slot, &c, ck, from, want - from, 0};
+                                if (base_chunk > 0) {
+                                    f.chunk = base_chunk;
+                                    const int64_t k = (f.n + base_chunk - 1) / base_chunk;
+                                    if (conc_even && k >= 2) f.chunk = std::min<int64_t>(base_chunk, ((f.n + k - 1) / k + 255) / 256 * 256);
+                                }
+                                chain_tokens += f.n;
+                                chain_fs.push_back(f);
+                            }
+                            if (!chain_fs.empty()) {
+                                std::string who;
+                                for (const ChainF& f : chain_fs)
+                                    who += (who.empty() ? "" : ", ") + std::string("slot ") + std::to_string(f.slot) + " " +
+                                           std::to_string((long long) f.n) + (f.ck != nullptr ? " (checkpoint)" : "");
+                                std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: %zu waiting turn(s) (%lld tokens: %s) "
+                                                     "chained behind this read's %lld (set up in %.1f ms)\n",
+                                             chain_fs.size(), (long long) chain_tokens, who.c_str(), (long long) (b0 - q0),
+                                             std::chrono::duration<double, std::milli>(Clock::now() - tch).count());
+                                chain_chunk = [&](int tag, const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
+                                    if (tag < 1 || tag > (int) chain_fs.size()) { ce = "a chained chunk without its turn"; return false; }
+                                    if (!use_mtp) return true;
+                                    const ChainF& f = chain_fs[(size_t) tag - 1];
+                                    std::vector<int32_t> nxt((size_t) T);
+                                    for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) f.c->ids[(size_t) (p0 + t + 1)];
+                                    // the last stage's batched draft K/V (its prompt scratch: nothing is captured or
+                                    // allocated - a slot drafter's own prompt pass captures graphs, and the drafters'
+                                    // card has no room for sixteen sets of them); declined: that slot's drafts read stale
+                                    // cells there (fewer kept), the output is the same
+                                    const char* why = nullptr;
+                                    if (stages.back()->sp.draft_kv(*slot_mtp[(size_t) f.slot], R_rows, nxt.data(), T, p0, ce, &why))
+                                        return true;
+                                    if (!ce.empty()) return false;
+                                    static bool said = false;
+                                    if (!said) {
+                                        said = true;
+                                        std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: a chained turn's draft K/V was not "
+                                                             "built (%s)\n", why != nullptr ? why : "declined");
+                                    }
+                                    return true;
+                                };
+                            }
+                        }
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
@@ -22385,7 +22515,33 @@ int main(int argc, char** argv) {
                                         sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
                                                             think_before(q0));
 #endif
-                                    read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
+                                    if (chain_fs.empty()) {
+                                        read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
+                                    } else {
+                                        read_ok = sp.run_segment(ids.data() + q0, b0 - q0, q0, read_err);
+                                        if (read_ok && sp.stopped_at() < 0) {
+                                            // the chained turns: the yield's sleep between chunks stays, a give-way does not
+                                            std::function<bool()> lead_stop = sp.stop_at_chunk;
+                                            sp.stop_at_chunk = [&lead_stop] { if (lead_stop) (void) lead_stop(); return false; };
+                                            for (size_t i = 0; i < chain_fs.size() && read_ok; ++i) {
+                                                const ChainF& f = chain_fs[i];
+                                                if (f.chunk > 0 && f.chunk < C) sp.force_chunk(f.chunk, false, true);
+                                                std::vector<strata::core::SessionState*> css;
+                                                for (size_t k = 0; k < bslot_ss.size(); ++k) css.push_back(bslot_ss[k][(size_t) f.slot].get());
+                                                sp.set_chain(css, (int) i + 1);
+                                                chain_ran = i + 1;
+                                                read_ok = sp.run_segment(f.c->ids.data() + f.from, f.n, f.from, read_err);
+                                            }
+                                            sp.set_chain({}, 0);
+                                            sp.stop_at_chunk = lead_stop;
+                                        }
+                                        std::string de;
+                                        if (!sp.drain(de) && read_ok) {
+                                            read_ok = false;
+                                            read_err = de;
+                                        }
+                                        if (!read_ok) chain_ok = false;
+                                    }
                                 }
                             } catch (const std::exception& x) {
                                 read_ok = false;
@@ -22482,7 +22638,50 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "strata batch: STRATA_CO_CONT: %zu continuation(s) read with this request's %lld tokens (%.0f ms)\n",
                                          co_cands.size(), (long long) (b0 - a0), read_ms);
                             std::fflush(stderr);
-                        } else if (co_prepared) {   // a failed pass may have part-read a slot: it holds nothing now
+                        }
+                        if (!chain_fs.empty()) {
+                            chain_chunk = nullptr;
+                            for (size_t i = 0; i < chain_fs.size(); ++i) {
+                                const ChainF& f = chain_fs[i];
+                                BSlot& sl = bs[(size_t) f.slot];
+                                if (chain_ok && i < chain_ran) {
+                                    sl.ids.assign(f.c->ids.begin(), f.c->ids.end() - 1);
+                                    sl.cached = true;
+                                    std::vector<ConvCheckpoint> kept;
+                                    for (ConvCheckpoint& ck : sl.checks) {
+                                        bool pref = ck.imgs.empty() && ck.ids.size() <= sl.ids.size();
+                                        for (size_t j = 0; pref && j < ck.ids.size(); ++j) pref = ck.ids[j] == sl.ids[j];
+                                        if (pref) kept.push_back(std::move(ck));
+                                        else if (ckpt_pool.on()) ckpt_pool.give(std::move(ck));
+                                    }
+                                    sl.checks = std::move(kept);
+                                    if (use_mtp) slot_mtp[(size_t) f.slot]->set_prompt_len((int64_t) sl.ids.size());
+                                    std::printf("BCOK %d %lld\n", f.slot, (long long) sl.ids.size());
+                                } else if (i < chain_ran) {   // part-read: it holds nothing now
+                                    for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                        const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                        strata::core::session_zero(*bslot_ss[k][(size_t) f.slot], g, nullptr, nullptr);
+                                        cudaDeviceSynchronize();
+                                    }
+                                    sl = BSlot{};
+                                } else if (f.ck != nullptr) {   // not read (the lead gave way): the slot holds its checkpoint
+                                    sl.ids.assign(f.ck->ids.begin(), f.ck->ids.end());
+                                    std::vector<ConvCheckpoint> kept;
+                                    for (ConvCheckpoint& ck : sl.checks) {
+                                        bool pref = ck.imgs.empty() && ck.ids.size() <= sl.ids.size();
+                                        for (size_t j = 0; pref && j < ck.ids.size(); ++j) pref = ck.ids[j] == sl.ids[j];
+                                        if (pref) kept.push_back(std::move(ck));
+                                        else if (ckpt_pool.on()) ckpt_pool.give(std::move(ck));
+                                    }
+                                    sl.checks = std::move(kept);
+                                }
+                            }
+                            std::fflush(stdout);
+                            std::fprintf(stderr, "strata batch: STRATA_CHAIN_READ: %zu of %zu chained turn(s) read%s (%.0f ms with "
+                                                 "this request's %lld tokens)\n", chain_ok ? chain_ran : (size_t) 0,
+                                         chain_fs.size(), chain_ok ? "" : ", the chain failed", read_ms, (long long) (b0 - q0));
+                        }
+                        if (co_prepared && !read_ok) {   // a failed pass may have part-read a slot: it holds nothing now
                             for (const CoCand& u : co_cands) {
                                 for (size_t k = 0; k < bslot_ss.size(); ++k) {
                                     const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);

@@ -369,6 +369,28 @@ public:
     bool run_multi_prepared(const std::vector<Seg>& segs, std::string& err);
     void lm_abandon_multi();
 
+    /// Chunk-major chain (generate.cpp, opt-in STRATA_CHAIN_READ): several prompts read back to back through ONE
+    /// chunk pipeline of a layer split, so a later stage finishes one prompt's last chunks while the first stage
+    /// starts the next prompt (no fill / drain between them).  set_chain: the next run_segment on this (first) stage
+    /// reads into ss[0] and hands ss[1], ss[2], ... to the later stages with its chunks (empty: every stage's own
+    /// session).  A chained session carries no PleRun of its own: the PLE weights, table and scratch stay this stage's
+    /// main session's, the history and the two previous tokens are the chained session's.  `tag` rides with the
+    /// chunks: chain_tag() on any stage says whose chunk a callback (on_chunk / on_stage_chunk) is reporting (0: none).
+    void set_chain(const std::vector<core::SessionState*>& ss, int tag) {
+        chain_n_ = 0;
+        for (core::SessionState* p : ss) {
+            if (chain_n_ >= kChainMax) break;
+            chain_ss_[chain_n_++] = p;
+        }
+        chain_tag_ = tag;
+    }
+    int chain_tag() const { return chain_tag_; }
+    /// One prompt of a chain: as run() without draining the later stages (drain() ends the chain).
+    bool run_segment(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
+        return run_impl(tokens, n, pos0, err);
+    }
+    bool drain(std::string& err) { return drain_pipeline(err); }
+
     bool layer_major_mid() const {
         const Prefill* p = this;
         while (p->next_ != nullptr) p = p->next_;
@@ -412,6 +434,10 @@ private:
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     int64_t kva_floor_ = 0;             ///< kva_floor()
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
+    static constexpr int kChainMax = 8;
+    core::SessionState* chain_ss_[kChainMax] = {};   ///< set_chain (later stages: set by the stage before, per chunk)
+    int chain_n_ = 0;
+    int chain_tag_ = 0;
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
     bool force_single_ = false, force_planned_ = false;
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
