@@ -362,6 +362,12 @@ public:
     /// prompt fills its own sessions; `on_chunk` / `on_stage_chunk` report the FIRST prompt only.  Returns false with `err`
     /// when the layer-major walk does not apply (then nothing was read; the caller reads the prompts one by one).
     bool run_multi(const std::vector<Seg>& segs, std::string& err);
+    /// Continuation co-read on a concurrent reader thread (generate.cpp, opt-in STRATA_CO_CONT): the caller sizes the
+    /// layer-major buffers with lm_prepare_multi on ITS thread (so the reader thread never allocates), restores the
+    /// segments' slot sessions, then run_multi_prepared reads them.  lm_abandon_multi gives the buffers back unused.
+    bool lm_prepare_multi(int64_t n, std::string& why);
+    bool run_multi_prepared(const std::vector<Seg>& segs, std::string& err);
+    void lm_abandon_multi();
 
     bool layer_major_mid() const {
         const Prefill* p = this;

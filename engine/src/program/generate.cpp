@@ -22238,6 +22238,99 @@ int main(int argc, char** argv) {
                             return false;
                         };
                         share_gate();   // on this thread, before the reader starts
+                        // STRATA_CO_CONT=1 (opt-in): continuation co-read.  Waiting turns the server sent as BCO whose
+                        // slot holds their conversation (a turn checkpoint of the slot is a prefix of the new prompt)
+                        // are read in THIS read's layer-major pass, into their own slots' sessions: the super-chunk is
+                        // sized here and the checkpoint restored here (nothing in flight yet, the reader thread never
+                        // allocates); the reader then runs run_multi_prepared with no force_chunk and no chunk yield.
+                        // A declined prepare or a failed restore leaves the plain read (a failed restore clears that
+                        // slot, so nothing ever resumes from a state its ids do not describe).
+                        static const bool co_cont = [] {
+                            const char* v = std::getenv("STRATA_CO_CONT");
+                            return v != nullptr && std::atoi(v) != 0;
+                        }();
+                        using PSeg = strata::prefill::Prefill::Seg;
+                        struct CoCand { const CoReq* c; const ConvCheckpoint* ck; int64_t from; };
+                        std::vector<CoCand> co_cands;
+                        std::vector<PSeg> co_segs;
+                        bool co_prepared = false;
+                        if (co_cont && !planned && q0 == a0 && !co_set.empty() && req_imgs.empty()) {
+                            int64_t total = b0 - a0;
+                            for (const CoReq& c : co_set) {
+                                if (c.slot < 0 || c.slot >= (int) bs.size() || c.slot == admit_slot) continue;
+                                const BSlot& sl = bs[(size_t) c.slot];
+                                if (sl.active || sl.partial || !sl.cached) continue;
+                                bool dup = false;
+                                for (const CoCand& u : co_cands) dup = dup || u.c->slot == c.slot;
+                                if (dup) continue;
+                                const ConvCheckpoint* best = nullptr;
+                                for (const ConvCheckpoint& ck : sl.checks) {
+                                    if (ck.imgs.empty() && ck.ids.size() >= 2 && ck.ids.size() < c.ids.size() &&
+                                        (stages.empty() || ck.stage_parts.size() == stages.size())) {
+                                        bool pref = true;
+                                        for (size_t i = 0; i < ck.ids.size() && pref; ++i)
+                                            pref = ck.ids[i] == (int32_t) c.ids[i];
+                                        if (pref && (best == nullptr || ck.ids.size() > best->ids.size())) best = &ck;
+                                    }
+                                }
+                                if (best == nullptr) continue;
+                                const int64_t from = (int64_t) best->ids.size();
+                                if ((int64_t) c.ids.size() - 1 - from < 64) continue;
+                                co_cands.push_back({&c, best, from});
+                                total += (int64_t) c.ids.size() - 1 - from;
+                            }
+                            if (!co_cands.empty()) {
+                                auto saved_stop = sp.stop_at_chunk;
+                                sp.stop_at_chunk = nullptr;   // lm_prepare declines a yielding read
+                                std::string why;
+                                if (!sp.lm_prepare_multi(total, why)) {
+                                    std::fprintf(stderr, "strata batch: STRATA_CO_CONT: multi-prompt buffers declined (%s); reading plainly\n", why.c_str());
+                                    sp.stop_at_chunk = saved_stop;
+                                    co_cands.clear();
+                                } else {
+                                    std::vector<CoCand> kept;
+                                    for (const CoCand& u : co_cands) {
+                                        bool ok = true;
+                                        for (size_t k = 0; k < bslot_ss.size() && ok; ++k) {
+                                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                            ok = cudaDeviceSynchronize() == cudaSuccess &&
+                                                 checkpoint_restore(k == 0 ? *u.ck : u.ck->stage_parts[k - 1], *bslot_ss[k][(size_t) u.c->slot], g);
+                                        }
+                                        if (ok) { kept.push_back(u); continue; }
+                                        std::fprintf(stderr, "strata batch: STRATA_CO_CONT: restoring slot %d's checkpoint failed; clearing the slot\n", u.c->slot);
+                                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                            strata::core::session_zero(*bslot_ss[k][(size_t) u.c->slot], g, nullptr, nullptr);
+                                            cudaDeviceSynchronize();
+                                        }
+                                        bs[(size_t) u.c->slot] = BSlot{};
+                                    }
+                                    co_cands = std::move(kept);
+                                    if (co_cands.empty()) {
+                                        sp.lm_abandon_multi();
+                                        sp.stop_at_chunk = saved_stop;
+                                    } else {
+                                        PSeg lead;
+                                        lead.tokens = ids.data() + a0;
+                                        lead.n = b0 - a0;
+                                        lead.pos0 = a0;
+                                        co_segs.push_back(lead);
+                                        for (const CoCand& u : co_cands) {
+                                            PSeg sg;
+                                            sg.tokens = u.c->ids.data() + u.from;
+                                            sg.n = (int64_t) u.c->ids.size() - 1 - u.from;
+                                            sg.pos0 = u.from;
+                                            for (size_t k = 0; k < bslot_ss.size(); ++k) sg.stage_ss.push_back(bslot_ss[k][(size_t) u.c->slot].get());
+                                            co_segs.push_back(sg);
+                                        }
+                                        co_prepared = true;
+                                        std::fprintf(stderr, "strata batch: STRATA_CO_CONT: reading this request's %lld tokens with %zu continuation(s) (%lld tokens) in one layer-major pass\n",
+                                                     (long long) (b0 - a0), co_cands.size(), (long long) total);
+                                        std::fflush(stderr);
+                                    }
+                                }
+                            }
+                        }
                         const int init_aw = conc_active_writers.load(std::memory_order_acquire);
                         int64_t eff_chunk = 0;
                         if (conc_chunk > 0 && conc_chunk < C && init_aw > 0) {
@@ -22257,14 +22350,19 @@ int main(int argc, char** argv) {
                         std::thread reader([&] {
                             conc_thread_cpus();
                             try {   // (an exception leaving a std::thread ends the process: a failed read instead)
-                                if (eff_chunk > 0 && eff_chunk < C) sp.force_chunk(eff_chunk, false, true);
-                                else if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                                if (co_prepared) {
+                                    sp.stop_at_chunk = nullptr;   // (the prepared pass reads every token; no yields)
+                                    read_ok = sp.run_multi_prepared(co_segs, read_err);
+                                } else {
+                                    if (eff_chunk > 0 && eff_chunk < C) sp.force_chunk(eff_chunk, false, true);
+                                    else if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
 #ifdef STRATA_WITH_LOOP
-                                if (req_la.loaded())
-                                    sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
-                                                        think_before(q0));
+                                    if (req_la.loaded())
+                                        sp.set_loop_request(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking,
+                                                            think_before(q0));
 #endif
-                                read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
+                                    read_ok = sp.run(ids.data() + q0, b0 - q0, q0, read_err);
+                                }
                             } catch (const std::exception& x) {
                                 read_ok = false;
                                 read_err = std::string("the prompt read failed: ") + x.what();
@@ -22340,6 +22438,36 @@ int main(int argc, char** argv) {
                                      (long long) (pipe_rows - rows0),
                                      read_ms > 0.0 ? 1000.0 * (double) (pipe_rows - rows0) / read_ms : 0.0,
                                      per.c_str());
+                        if (co_prepared && read_ok) {
+                            for (const CoCand& u : co_cands) {
+                                BSlot& sl = bs[(size_t) u.c->slot];
+                                sl.ids.assign(u.c->ids.begin(), u.c->ids.end() - 1);   // (the last token: its own first window)
+                                sl.cached = true;
+                                std::vector<ConvCheckpoint> kept;
+                                for (ConvCheckpoint& ck : sl.checks) {
+                                    bool pref = ck.imgs.empty() && ck.ids.size() <= sl.ids.size();
+                                    for (size_t i = 0; pref && i < ck.ids.size(); ++i)
+                                        pref = ck.ids[i] == sl.ids[i];
+                                    if (pref) kept.push_back(std::move(ck));
+                                    else if (ckpt_pool.on()) ckpt_pool.give(std::move(ck));
+                                }
+                                sl.checks = std::move(kept);
+                                std::printf("BCOK %d %lld\n", u.c->slot, (long long) sl.ids.size());
+                            }
+                            std::fflush(stdout);
+                            std::fprintf(stderr, "strata batch: STRATA_CO_CONT: %zu continuation(s) read with this request's %lld tokens (%.0f ms)\n",
+                                         co_cands.size(), (long long) (b0 - a0), read_ms);
+                            std::fflush(stderr);
+                        } else if (co_prepared) {   // a failed pass may have part-read a slot: it holds nothing now
+                            for (const CoCand& u : co_cands) {
+                                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                                    strata::core::session_zero(*bslot_ss[k][(size_t) u.c->slot], g, nullptr, nullptr);
+                                    cudaDeviceSynchronize();
+                                }
+                                bs[(size_t) u.c->slot] = BSlot{};
+                            }
+                        }
                         if (!read_ok) {
                             e = read_err;
                             return false;

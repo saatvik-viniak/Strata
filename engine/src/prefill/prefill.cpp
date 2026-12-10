@@ -8901,6 +8901,44 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
     return ok;
 }
 
+// Continuation co-read (generate.cpp STRATA_CO_CONT): prepare here, run on the reader thread.  lm_force_ stays set
+// between the two so the sizing matches run_multi's; run_multi_prepared (or lm_abandon_multi) clears it.
+bool Prefill::lm_prepare_multi(int64_t n, std::string& why) {
+    if (hand_in_ != nullptr || !impl_) { why = "chunk hand-off in use"; return false; }
+#ifdef STRATA_WITH_LOOP
+    if (cyc_ != nullptr) { why = "cyclic layer split"; return false; }
+#endif
+    if (!tap_layers_.empty()) { why = "prompt taps are for one prompt"; return false; }
+    for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = true;
+    if (lm_prepare_chain(n, why) <= 0) {
+        for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = false;
+        return false;
+    }
+    return true;
+}
+
+bool Prefill::run_multi_prepared(const std::vector<Seg>& segs, std::string& err) {
+    err.clear();
+    struct ForceOff {
+        Prefill* h;
+        ~ForceOff() { for (Prefill* q = h; q != nullptr; q = q->next_) q->lm_force_ = false; }
+    } force_off{this};
+    bool ok = lm_run(segs, 0, nullptr, err);
+    std::string drain_err;
+    if (!drain_pipeline(drain_err) && ok) {
+        ok = false;
+        err = drain_err;
+    }
+    for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_mid_ = false;
+    lm_release_chain();
+    return ok;
+}
+
+void Prefill::lm_abandon_multi() {
+    lm_release_chain();
+    for (Prefill* q = this; q != nullptr; q = q->next_) q->lm_force_ = false;
+}
+
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
     Impl& m = *impl_;
