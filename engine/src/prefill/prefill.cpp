@@ -8734,6 +8734,20 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         const int64_t sv = fit(true);
         if (sv == S) { s_use = sv; r_dev = true; } else s_use = fit(false);
     }
+    // Continuation co-read fallback (lm_force_ only): when the carved super-chunk does not fit (a card packed with
+    // resident experts has ~200 MiB free; one chunk carves ~209 MiB), alias mixed/mixed_h/inj onto the chunk buffers
+    // lm_run points into anyway (m.mixed/mixed_h/inj, T rows each, restored after every run) and carve only
+    // acc/ids/w/tab/R2/xa (~50 MiB at T).  One chunk only (the chunk buffers' size); the chain's cap rounds settle
+    // every stage on it.  Only as a fallback: a card with room keeps the carved buffers exactly as before.
+    bool alias = false;
+    uint64_t alias_bytes = 0;
+    if (s_use <= 0 && lm_force_ && !use_pool && m.mixed != nullptr && m.mixed_h != nullptr && m.inj != nullptr &&
+        (cap <= 0 || m.T <= cap)) {
+        const int64_t s = m.T;
+        const uint64_t need = (uint64_t) s * ((uint64_t) (N + 2 * K) * 4) + (uint64_t) lm_table_ints(s * K, G) * 4 + 4096 +
+                              (uint64_t) m.T * D * 4 + 256 + (fz ? (uint64_t) fused::act_bytes(s, N) + 256 : 0);
+        if ((int64_t) need <= room) { alias = true; alias_bytes = need; s_use = s; r_dev = false; }
+    }
     if (s_use <= 0) {
         // the need side too, so a user can see how far off it is and free that much (--vram-reserve-mib,
         // --vram-reserve-later-mib, a smaller --max-context): the smallest super-chunk fit() tried, in the cheaper of
@@ -8768,7 +8782,7 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         if (!host_grow(rh, lb.R_host_n, (size_t) s_use * D)) { why = "no pinned RAM for the residual rows"; lb.R_host = nullptr; return 0; }
         lb.R_host = (float*) rh;
     }
-    const uint64_t bytes = dev_bytes(s_use, r_dev);
+    const uint64_t bytes = alias ? alias_bytes : dev_bytes(s_use, r_dev);
     void* d = nullptr;
     if (use_pool) {
         d = m.lm.pool;
@@ -8780,13 +8794,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     lb.dev = d;
     uint8_t* q = (uint8_t*) d;
     auto carve_b = [&](size_t b) { uint8_t* p = q; q += (b + 255) & ~(size_t) 255; return p; };
-    lb.mixed = (float*) carve_b((size_t) s_use * N * 4);
+    lb.mixed = alias ? m.mixed : (float*) carve_b((size_t) s_use * N * 4);
     lb.acc = (float*) carve_b((size_t) s_use * N * 4);
-    lb.mixed_h = (uint16_t*) carve_b((size_t) s_use * N * 2);
-    lb.inj = (float*) carve_b((size_t) s_use * HC * 4);
+    lb.mixed_h = alias ? m.mixed_h : (uint16_t*) carve_b((size_t) s_use * N * 2);
+    lb.inj = alias ? m.inj : (float*) carve_b((size_t) s_use * HC * 4);
     lb.ids = (int32_t*) carve_b((size_t) s_use * K * 4);
     lb.w = (float*) carve_b((size_t) s_use * K * 4);
-    lb.R = r_dev ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
+    lb.R = (!alias && r_dev) ? (float*) carve_b((size_t) s_use * D * 4) : nullptr;
     lb.tab = (int32_t*) carve_b(tab * 4);
     lb.tab_n = tab;
     lb.R2 = r_dev ? nullptr : (float*) carve_b((size_t) m.T * D * 4);
