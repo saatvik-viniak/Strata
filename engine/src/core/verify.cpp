@@ -6139,6 +6139,7 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
     cudaError_t le = cudaGraphLaunch(exec_bm_[key], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(save_bm_[key], cs_);   // the rows the commit replays, kept for it
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
+    ++dc_pending_[key];   // its commit graph stays until batch_commit_rows has launched it
     (void) cudaStreamQuery(cs_);
     b_k_ = 0;
     b_steps_ = le_ - lb_;
@@ -6150,7 +6151,8 @@ bool Verifier::batch_launch_rows(const int* rows, int S, int hbase, const int32_
 bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* keep, const int32_t* tokens,
                                  const int64_t* pos, std::string& err) {
     const OnDevice on_device(device_);
-    const auto it = dcommit_bm_.find(bkey(rows, S, hbase));
+    const auto dkey = bkey(rows, S, hbase);
+    const auto it = dcommit_bm_.find(dkey);
     if (it == dcommit_bm_.end() || it->second == nullptr) { err = "verify: a deferred commit without its window"; return false; }
     const int64_t CB = 2 + max_t_;
     // Each slot's accepted prefix.  The graph reads it from mapped memory when it runs; this slot's entry is written
@@ -6167,6 +6169,10 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     const cudaError_t le = cudaGraphLaunch(it->second, cs_);
+    {   // (launched: an eviction synchronizes the stream before it frees the graph)
+        const auto p = dc_pending_.find(dkey);
+        if (p != dc_pending_.end() && --p->second <= 0) dc_pending_.erase(p);
+    }
     if (le != cudaSuccess) { err = std::string("verify: deferred commit launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     if (ple_stage())   // the host's side of the commit (the hash's last two tokens), the accepted rows only
@@ -6183,6 +6189,10 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
 }
 
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {
+    // The pipelined (STRATA_PIPED_MTP) save + deferred-commit graphs share the layout's key.  They used to be freed only
+    // with the Verifier, so every layout ever seen kept its pair: VRAM shrank over hours until the window cache held 1
+    // layout (a capture every window) and a capture failed with out of memory (fatal).  They go with their layout now,
+    // and an orphan pair (its layout evicted while its commit was pending) goes at the next eviction.
     evicted = false;
     auto old = exec_bm_.end();
     uint64_t oldest = UINT64_MAX;
@@ -6192,20 +6202,44 @@ bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, st
         const uint64_t t = u == bm_used_.end() ? 0 : u->second;
         if (t < oldest) { oldest = t; old = it; }
     }
-    if (old == exec_bm_.end()) return true;
+    auto pending = [&](const std::vector<int>& k) {
+        const auto p = dc_pending_.find(k);
+        return p != dc_pending_.end() && p->second > 0;
+    };
+    auto orphan = [&](const std::vector<int>& k) {
+        return k != keep && !pending(k) && (old == exec_bm_.end() || k != old->first) && exec_bm_.find(k) == exec_bm_.end();
+    };
+    bool any_orphan = false;
+    for (auto* m : {&save_bm_, &dcommit_bm_})
+        for (auto& kv : *m) any_orphan = any_orphan || orphan(kv.first);
+    if (old == exec_bm_.end() && !any_orphan) return true;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = "verify: synchronizing before batch graph eviction failed";
         return false;
     }
-    const auto old_key = old->first;
-    if (old->second) cudaGraphExecDestroy(old->second);
-    exec_bm_.erase(old);
-    bm_used_.erase(old_key);
-    auto commit_old = commit_bm_.find(old_key);
-    if (commit_old != commit_bm_.end()) {
-        if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
-        commit_bm_.erase(commit_old);
+    std::vector<int> old_key;
+    if (old != exec_bm_.end()) {
+        old_key = old->first;
+        if (old->second) cudaGraphExecDestroy(old->second);
+        exec_bm_.erase(old);
+        bm_used_.erase(old_key);
+        auto commit_old = commit_bm_.find(old_key);
+        if (commit_old != commit_bm_.end()) {
+            if (commit_old->second) cudaGraphExecDestroy(commit_old->second);
+            commit_bm_.erase(commit_old);
+        }
     }
+    for (auto* m : {&save_bm_, &dcommit_bm_})
+        for (auto it = m->begin(); it != m->end();) {
+            const bool go = it->first != keep && !pending(it->first) &&
+                            ((!old_key.empty() && it->first == old_key) || exec_bm_.find(it->first) == exec_bm_.end());
+            if (go) {
+                if (it->second) cudaGraphExecDestroy(it->second);
+                it = m->erase(it);
+            } else {
+                ++it;
+            }
+        }
     evicted = true;
     return true;
 }
@@ -6396,7 +6430,8 @@ bool Verifier::instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, cons
     }
     if (freed > 0)
         std::fprintf(stderr, "strata verify: no VRAM for a new window graph: freed the graphs of %d older batch slot "
-                             "layouts, %zu kept (a larger --vram-reserve-mib keeps more)\n", freed, exec_bm_.size());
+                             "layouts, %zu kept, %zu/%zu deferred save/commit kept (a larger --vram-reserve-mib keeps more)\n",
+                     freed, exec_bm_.size(), save_bm_.size(), dcommit_bm_.size());
     // #3702: a single-request window with nothing of a batch left to free: free the graphs of other window sizes
     int freed_sizes = 0;
     for (bool evicted = true; ie == cudaErrorMemoryAllocation && evicted && keep_t > 0;) {

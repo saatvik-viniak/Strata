@@ -580,6 +580,8 @@ private:
     void* dc_arena_ = nullptr;
     int32_t *h_commitd_ = nullptr, *m_commitd_ = nullptr, *commitd_ = nullptr;
     std::map<std::vector<int>, cudaGraphExec_t> save_bm_, dcommit_bm_;
+    /// launched pipelined windows whose deferred commit has not run yet, by layout: their commit graph is not evicted
+    std::map<std::vector<int>, int> dc_pending_;
     bool capture_deferred(const int* rows, int S, int hbase, std::string& err);
     /// Free the graph pair of the least recently used batch layout other than `keep` (`evicted`: there was one).
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
