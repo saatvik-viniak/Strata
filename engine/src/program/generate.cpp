@@ -571,6 +571,17 @@ bool ckpt_threads_env() {
     }();
     return on;
 }
+// STRATA_PARK_STAGE_THREADS=1 (read once; off by default): a layer split's park saves every stage's image at once, the
+// first stage's on the calling thread and each later stage's on a thread of its own device (kept for the process, as
+// STRATA_CKPT_THREADS keeps its own), instead of one stage after the other.  Each image is the same save of the same
+// state; only when the stages' copies run differs.
+bool park_stage_threads_env() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PARK_STAGE_THREADS");
+        return v && v[0] != '0';
+    }();
+    return on;
+}
 // STRATA_SLOT_CKPT_MOVE=1 (read once; off by default): a batch admission MOVES its own turn checkpoint into the slot
 // instead of copying it (~112 MB of host vectors).  The main session's chain no longer holds it, so the request path
 // looks for it in the slots' checkpoints too: while the main session's cells still hold its tokens it is restored there
@@ -14947,6 +14958,7 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
+        StageThreads park_threads;   // STRATA_PARK_STAGE_THREADS: the later stages' park images (started on first use)
         auto park_source = [&](const ParkSource& src, size_t held) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
@@ -15181,6 +15193,44 @@ int main(int argc, char** argv) {
                     }
                     checks.erase(checks.begin() + (std::ptrdiff_t) w, checks.end());
                 }
+                if (park_stage_threads_env() && n_st > 0) {
+                    // STRATA_PARK_STAGE_THREADS: job 0 = the first stage (this thread, its device current), job k = stage
+                    // k - 1's image on thread k (always the same device for a thread); each job its own error and sums
+                    std::vector<strata::core::SavedConversation> parts(n_st);
+                    std::vector<std::string> why(n_st + 1);
+                    std::vector<size_t> rb(n_st + 1, 0);
+                    std::vector<char> ok(n_st + 1, 0);
+                    std::vector<std::exception_ptr> thrown(n_st + 1);
+                    const std::function<void(size_t)> save_stage = [&](size_t k) {
+                        try {
+                            if (k == 0) {
+                                ok[0] = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, why[0],
+                                        std::move(reuse), &rb[0], storage.empty() ? nullptr : &storage,
+                                        moved.empty() ? nullptr : &moved);
+                                return;
+                            }
+                            const size_t j = k - 1;
+                            const strata::core::OnDevice on(stages[j]->dev);
+                            if (cudaDeviceSynchronize() != cudaSuccess) { why[k] = "stage sync failed"; return; }
+#ifdef STRATA_WITH_LOOP
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[j], src.cvec, src.loop_key};
+#else
+                            const strata::core::ConversationView view_k{src.ids, src.imgs, cs.parts[j], src.cvec};
+#endif
+                            ok[k] = strata::core::conversation_snapshot_save(parts[j], view_k, *src.stage_sessions[j], g,
+                                    draft_of(j), why[k], std::move(stage_reuse[j]), &rb[k]);
+                        } catch (...) {
+                            thrown[k] = std::current_exception();
+                        }
+                    };
+                    park_threads.run(n_st + 1, save_stage);
+                    for (ConvCheckpoint& c : storage) ckpt_pool.give(std::move(c));
+                    for (const auto& t : thrown) if (t) std::rethrow_exception(t);   // (a bad_alloc: skip parking, below)
+                    for (size_t k = 0; k <= n_st; ++k) if (!ok[k]) { err = why[k]; return false; }
+                    for (const size_t r : rb) reused_bytes += r;
+                    pool_topup();
+                    for (auto& part : parts) image.stage_images.push_back(std::move(part));
+                } else {
                 const bool saved = strata::core::conversation_snapshot_save(image, view, src.session, g, draft0, err,
                         std::move(reuse), &reused_bytes, storage.empty() ? nullptr : &storage,
                         moved.empty() ? nullptr : &moved);
@@ -15202,6 +15252,7 @@ int main(int argc, char** argv) {
                         return false;
                     image.stage_images.push_back(std::move(part));
                 }
+                }   // (STRATA_PARK_STAGE_THREADS off)
                 auto mem_after = strata::core::sample_host_memory();
                 // (the park pools' idle memory is the first RAM to go back here too: a park the check refuses with the pools held would pass without them)
                 if (!strata::core::conversation_memory_admit(

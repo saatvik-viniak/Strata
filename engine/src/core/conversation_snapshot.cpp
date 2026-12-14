@@ -298,7 +298,7 @@ bool on_device(const void* p) {
 // STRATA_PARK_TRACE: where conversation_kv_save's time goes since the park's begin (ms): the pointer-attribute
 // queries, the host buffer resizes and the copies (into the stage, or the synchronous ones).  Read by the park trace.
 struct KvSaveTrace { double attrs = 0, resize = 0, copy = 0; long resize_faults = 0; };
-KvSaveTrace& kv_save_trace() { static KvSaveTrace t; return t; }
+KvSaveTrace& kv_save_trace() { static thread_local KvSaveTrace t; return t; }   // (per thread: STRATA_PARK_STAGE_THREADS saves stages at once)
 bool park_trace_on() {
     static const bool on = std::getenv("STRATA_PARK_TRACE") != nullptr;
     return on;
@@ -1183,6 +1183,9 @@ long conversation_kv_save_trace_faults() { return kv_save_trace().resize_faults;
 
 bool conversation_park_async_begin(size_t need) {
     if (park_trace_on()) kv_save_trace() = {};   // (the sums cover this park's saves)
+    // STRATA_PARK_ASYNC off: nothing below is used (the stage is never active), and the stages of a layer split may be
+    // here at once (STRATA_PARK_STAGE_THREADS), so the shared stage is not touched
+    if (!park_async_on()) return false;
     conversation_park_join();   // (the stage is reused)
     ParkAsync& a = park_async();
     a.active = false;
