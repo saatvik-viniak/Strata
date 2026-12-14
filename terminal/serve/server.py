@@ -440,6 +440,9 @@ QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep
 # #4271: a streaming client that stops reading (a hung process, a network that dropped) leaves the thread that writes to
 # it blocked once the socket buffers are full - and that thread holds the engine's turn.  A write that makes no progress
 # for this long ends the request as a disconnect (the engine is stopped, the turn given back).  0: no limit, as before.
+# STRATA_LATE_COALESCE=N (opt-in; the engine's STRATA_CHAIN_LATE): while a batch admission reads, up to N requests that
+# start waiting meanwhile are sent as BCO lines at once (the engine chains them behind the running read)
+LATE_COALESCE_MAX = max(0, int(os.environ.get("STRATA_LATE_COALESCE") or 0))
 STREAM_WRITE_TIMEOUT_S = float(os.environ.get("STRATA_STREAM_WRITE_TIMEOUT_S", "60") or 0)
 # Reads that had no timeout (#1317).  A blocking read of the image encoder's pipe or of the engine's READY line that
 # never returned held the request turn for good: the engine then sat idle in its command loop, so no watchdog could
@@ -1750,7 +1753,7 @@ class StrataEngine:
                     self.slot_cv.notify_all()
         threading.Thread(target=run, daemon=True).start()
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, want_lp=False, lines_q=None, on_tick=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -1767,19 +1770,24 @@ class StrataEngine:
         def send_stop():
             if lines_q is self.lines:               # (a STOP to the engine that replaced this one would stop another request)
                 self._send("STOP")
+        quiet_t = time.monotonic()                   # (on_tick: on_quiet still runs once per half second of quiet)
         while True:
+            if on_tick is not None:
+                on_tick()
             if held is not NO_LINE:
                 line, held = held, NO_LINE
             else:
                 try:
                     # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
                     # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
-                    line = lines_q.get(timeout=0.5)
+                    line = lines_q.get(timeout=0.5 if on_tick is None else 0.05)
+                    quiet_t = time.monotonic()
                 except queue.Empty:
                     if cancel.is_set() and not stopped:
                         send_stop()
                         stopped = True
-                    if on_quiet is not None:
+                    if on_quiet is not None and (on_tick is None or time.monotonic() - quiet_t >= 0.5):
+                        quiet_t = time.monotonic()
                         on_quiet()
                     if time.monotonic() - beat >= 10.0:
                         beat = time.monotonic()
@@ -2133,7 +2141,7 @@ class StrataEngine:
             self.slot_claims.discard(slot)
             self.slot_cv.notify_all()
 
-    def _coalesce(self, cancel, lead_prompt):
+    def _coalesce(self, cancel, lead_prompt, late=False):
         """STRATA_COALESCE_PREFILL (the caller holds the control lines and sends its BGEN right after): reserve free slots
         for requests still waiting for the control lines and send their prompts as BCO lines; the engine reads them in the
         same layer-major pass as the BGEN's prompt.  Each follower finds its slot in cancel._strata_preslot."""
@@ -2143,17 +2151,24 @@ class StrataEngine:
             now = time.monotonic()
             with self.slot_cv:
                 return max(sum(1 for t in self.arrivals if now - t <= COALESCE_BURST_MS / 1000.0), 1 + len(self.wait_lens))
-        recent = seen()
-        if recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
+        cap = COALESCE_PREFILL - 1
+        if late:   # STRATA_LATE_COALESCE: requests that started waiting while this one's read runs (the engine chains them)
+            cap = max(0, LATE_COALESCE_MAX - getattr(cancel, "_strata_late_n", 0))
+            if cap == 0 or not self.wait_lens:
+                return
+            recent = COALESCE_MIN_REQS
+        else:
+            recent = seen()
+        if not late and recent < COALESCE_MIN_REQS and COALESCE_WAIT_MS > 0:
             time.sleep(0.010)                        # (the first request of a burst holds the lines before its neighbours have arrived)
             recent = seen()
         if recent < COALESCE_MIN_REQS:
             return                                   # one or two requests on this engine: a plain read, at most 10 ms lost
-        if COALESCE_WAIT_MS > 0:
+        if COALESCE_WAIT_MS > 0 and not late:
             time.sleep(COALESCE_WAIT_MS / 1000.0)    # the requests of a burst reach the server a few ms apart
         with self.slot_cv:
             for e in list(self.wait_lens):
-                if len(picked) >= COALESCE_PREFILL - 1:
+                if len(picked) >= cap:
                     break
                 prompt = e[3] if len(e) > 4 else None
                 rq = e[4] if len(e) > 4 else None
@@ -2173,8 +2188,10 @@ class StrataEngine:
                 picked.append((slot, prompt))
         for slot, prompt in picked:
             self._send(f"BCO {slot} {','.join(str(int(t)) for t in prompt)}")
+        if picked and late:
+            cancel._strata_late_n = getattr(cancel, "_strata_late_n", 0) + len(picked)
         if picked:
-            print(f"[strata] coalesce: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
+            print(f"[strata] coalesce{' (late)' if late else ''}: {len(picked)} waiting prompt(s) ({total - len(lead_prompt)} tokens) read with this "
                   f"request's {len(lead_prompt)}", flush=True)
 
     def _admit_next(self):
@@ -2561,8 +2578,10 @@ class StrataEngine:
                         if self.progress and live["state"] == "reading":
                             live["prompt_read"] = self.progress[0]
                     try:
+                        late_on = (LATE_COALESCE_MAX > 0 and COALESCE_PREFILL > 1 and not embeddings and self.slot_read)
                         for x in self._control(cancel, arrived, on_quiet=lambda: (ask(), note_progress()),
-                                               want_lp=want_lp, lines_q=lines_q):
+                                               want_lp=want_lp, lines_q=lines_q,
+                                               on_tick=(lambda: self._coalesce(cancel, prompt, late=True)) if late_on else None):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
