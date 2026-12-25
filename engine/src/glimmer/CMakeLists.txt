@@ -407,8 +407,15 @@ else()
   set(_glimmer_gpu_srcs
     glimmer_engine.cu
     nc_kquant_kernels.cu
-    glimmer_vision_cuda.cu
+    glimmer_volta_tc.cu
   )
+  # The picture encoder may run on a second card of another generation (GLIMMER_VISION_DEVICE).
+  set(GLIMMER_VISION_CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES}" CACHE STRING "CUDA architectures of the picture encoder")
+  add_library(glimmer_vision_cuda_obj OBJECT glimmer_vision_cuda.cu)
+  set_target_properties(glimmer_vision_cuda_obj PROPERTIES CUDA_ARCHITECTURES "${GLIMMER_VISION_CUDA_ARCHITECTURES}")
+  target_include_directories(glimmer_vision_cuda_obj PRIVATE ${_glimmer_includes})
+  target_compile_options(glimmer_vision_cuda_obj PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  list(APPEND _glimmer_gpu_srcs $<TARGET_OBJECTS:glimmer_vision_cuda_obj>)
 endif()
 if(UNIX AND NOT APPLE)
   list(APPEND _glimmer_libs ${CMAKE_DL_LIBS})
@@ -511,4 +518,11 @@ if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   enable_testing()
   add_test(NAME glimmer_unit_tests COMMAND glimmer_unit_tests)
   set_tests_properties(glimmer_unit_tests PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+if(STRATA_ENABLE_CUDA AND GLIMMER_VOLTA_TEST)
+  add_executable(volta_tc_test tests/volta_tc_test.cu glimmer_volta_tc.cu nc_kquant_kernels.cu ${_glimmer_cpu_ffn_srcs})
+  target_include_directories(volta_tc_test PRIVATE ${_glimmer_includes})
+  target_compile_options(volta_tc_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+  target_link_libraries(volta_tc_test PRIVATE ${_glimmer_libs})
 endif()

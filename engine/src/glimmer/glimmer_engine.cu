@@ -31,6 +31,8 @@
 #include "glimmer_suffix.hpp"
 #include "glimmer_tc16.cuh"
 #include "glimmer_vision.hpp"
+#include "glimmer_volta_attn.cuh"
+#include "glimmer_volta_tc.hpp"
 #include "nc_image_ids.hpp"
 #include "nc_kernels.cuh"
 
@@ -731,7 +733,78 @@ struct Fp8LtPlanCache {
     }
 };
 
-enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt };
+// Per row: best logit minus the logit of the token drafted for that position, after the monotonic soft cap.
+static __global__ void k_draft_gap(const float* __restrict__ logits, const int32_t* __restrict__ draft, float* __restrict__ gap,
+                                   int vocab, float scale, float cap) {
+    __shared__ float s_max[256];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(t) * vocab;
+    float m = -INFINITY;
+    for (int i = tid; i < vocab; i += 256) m = fmaxf(m, row[i]);
+    s_max[tid] = m;
+    __syncthreads();
+    for (int n = 128; n > 0; n >>= 1) {
+        if (tid < n) s_max[tid] = fmaxf(s_max[tid], s_max[tid + n]);
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float best = s_max[0], d = row[draft[t]];
+        if (scale > 0.0f) {   // raw logits
+            best *= scale; d *= scale;
+            if (cap > 0.0f) { best = cap * tanhf(best / cap); d = cap * tanhf(d / cap); }
+        }
+        gap[t] = best - d;
+    }
+}
+
+static __global__ void k_add_int(int* dst, const int* src, int add) { *dst = *src + add; }
+
+// Per row: the best token that is not the row's first choice, and how far its logit is below it (after the monotonic soft cap).
+static __global__ void k_top2(const float* __restrict__ logits, int32_t* __restrict__ id2, float* __restrict__ gap,
+                              int vocab, float scale, float cap) {
+    __shared__ float s_v[256];
+    __shared__ int s_i[256];
+    const int t = blockIdx.x, tid = threadIdx.x;
+    const float* row = logits + static_cast<size_t>(t) * vocab;
+    float best = 0.0f;
+    int best_i = -1;
+    for (int pass = 0; pass < 2; ++pass) {
+        float m = -INFINITY;
+        int mi = -1;
+        for (int i = tid; i < vocab; i += 256) {
+            const float v = row[i];
+            if (i != best_i && (v > m || mi < 0)) { m = v; mi = i; }
+        }
+        s_v[tid] = m;
+        s_i[tid] = mi;
+        __syncthreads();
+        for (int n = 128; n > 0; n >>= 1) {
+            if (tid < n) {
+                const float v = s_v[tid + n];
+                const int j = s_i[tid + n];
+                if (j >= 0 && (s_i[tid] < 0 || v > s_v[tid] || (v == s_v[tid] && j < s_i[tid]))) { s_v[tid] = v; s_i[tid] = j; }
+            }
+            __syncthreads();
+        }
+        const float top = s_v[0];
+        const int top_i = s_i[0];
+        __syncthreads();
+        if (pass == 0) {
+            best = top;
+            best_i = top_i;
+        } else if (tid == 0) {
+            float a = best, b = top;
+            if (scale > 0.0f) {   // raw logits
+                a *= scale; b *= scale;
+                if (cap > 0.0f) { a = cap * tanhf(a / cap); b = cap * tanhf(b / cap); }
+            }
+            id2[t] = top_i;
+            gap[t] = a - b;
+        }
+    }
+}
+
+enum class ActBufFormat { Invalid, Fp16, Bf16, Fp8, NvFp4, MxFp8, NvFp4Lt, VoltaTile };
 enum class LogitMode { None, LastRaw, AllRaw, LastGreedyArgmax, AllGreedyArgmax };
 
 struct DeviceWorkspace {
@@ -781,6 +854,7 @@ struct DeviceWorkspace {
     kernels::DraftCand* topk_part = nullptr; // 2-stage argmax & topk16 scratch
     uint8_t* topk_part_cnt = nullptr;        // [15 * 16] valid candidate counts per topk16 split
     int* d_pos = nullptr;       // [1] device position for CUDA Graph capture
+    int* d_pos_chunk = nullptr; // [4] position of each 16-token part of a wide check (Volta)
 
     void* q8_1 = nullptr;       // shared activation scratch: Q8_1 / FP16 / BF16 / FP8
     __half* x_f16 = nullptr;
@@ -1109,6 +1183,10 @@ struct GlimmerEngine::Impl {
     bool prof_rounds = false;
     bool tap_pinned = false;           // Auto-enabled on dual-GPU without P2P (zero user env vars!)
     bool enable_kv_flash_fp32 = false; // Auto-enabled on Turing/Volta/Pascal (sm < 8.0)
+    int host_pos0 = 0;      // host copy of d_pos for the prompt chunk that is running eagerly
+    int host_pos_T = 0;     // its length; 0 while no caller vouches for host_pos0
+    bool vprof_on = std::getenv("GLIMMER_VOLTA_PROF") != nullptr;   // per prompt chunk: time in projections and attention
+    double vprof[3] = {0.0, 0.0, 0.0};
     bool enable_sm61_dp4a = false;     // Auto-enabled on Pascal (sm_61) / Volta (sm_70)
     int kv_resident_layers = kGlimmerGlobalLayers; // 0..13 global NoPE layers in VRAM; rest host-mapped
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
@@ -1338,7 +1416,7 @@ struct GlimmerEngine::Impl {
 
     bool will_use_q8_1_proj(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
                             bool is_batched_decode) const noexcept {
-        if (is_float_qtype(mat.qtype) || ((mat.n_in & 31) != 0)) return false;
+        if (is_float_qtype(mat.qtype) || ((mat.n_in & 31) != 0) || mat.volta_packed) return false;
         if (mat.nvfp4_prepacked) return T <= 7;
         if (will_use_nvfp4_lt(w, mat, T, is_batched_decode)) return false;
         if (will_use_mxfp8_lt(w, mat, T, is_batched_decode)) return false;
@@ -2327,12 +2405,13 @@ struct GlimmerEngine::Impl {
 
         // 10a. Load-time zero-overhead NVFP4 (qtype=40) pre-repack to cuBLASLt layout on Blackwell (SM120/SM121).
         repack_model_nvfp4_weights_blackwell();
+        repack_model_volta();
 
         // 10b. Universal exact 2-stage bit-plane LM head (built after weights + KV + draft so headroom is exact).
         {
             const int lm_dev = model.num_gpus - 1;
             if (plan.enable_bitplane_head &&
-                model.output_weight.d_ptr != nullptr &&
+                model.output_weight.d_ptr != nullptr && !model.output_weight.volta_packed &&
                 bphead::available(ws[lm_dev].sm_major, ws[lm_dev].sm_minor) &&
                 bphead::supports_qtype(model.output_weight.qtype) &&
                 bphead::is_beneficial_for_qtype(model.output_weight.qtype)) {
@@ -2395,6 +2474,7 @@ struct GlimmerEngine::Impl {
             cond_loop_tried = true;
             auto& tw = ws[0];
             GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            if (margin_logits > 0.0f) ensure_margin_buffers(tw);
             ensure_kv_mapped(condloop::kBlockSize + 2);
             GLIMMER_CUDA_CHECK(cudaMemsetAsync(tw.d_tok_ids, 0, sizeof(int32_t) * condloop::kBlockSize, tw.stream));
             GLIMMER_CUDA_CHECK(cudaMemsetAsync(tw.df_ids, 0, sizeof(int32_t) * condloop::kBlockSize, tw.stream));
@@ -2428,6 +2508,7 @@ struct GlimmerEngine::Impl {
             };
             auto emit_verify = [&]() {
                 target_verify16_body_gpu();
+                emit_cond_margin_gap(tw);
             };
             auto emit_tap_ingest = [&]() {
                 ingest_draft_taps_body(condloop::kBlockSize);
@@ -2539,6 +2620,59 @@ struct GlimmerEngine::Impl {
     }
 
     // ---- Load-Time Zero-Overhead Blackwell NVFP4 (qtype=40) Pre-Repack ----
+
+    // Volta (sm_70): reorder every quantized matrix in place for the FP16 tensor-core projection (glimmer_volta_tc.hpp).
+    void repack_model_volta() {
+        const char* env = std::getenv("GLIMMER_VOLTA_TC");
+        if (env != nullptr && std::atoi(env) == 0) return;
+        int dev = -1;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            if (ws[d].sm_major == 7 && ws[d].sm_minor == 0) { dev = d; break; }
+        }
+        if (dev < 0) return;
+        const double t0 = now_sec();
+        GLIMMER_CUDA_CHECK(cudaSetDevice(dev));
+        if (!volta_tc::init()) {
+            std::fprintf(stderr, "[glimmer] volta_tc: init failed, using the INT8 path\n");
+            cudaSetDevice(0);
+            return;
+        }
+        int packed = 0, left = 0;
+        auto one = [&](GpuMatrix& m) {
+            if (m.d_ptr == nullptr || !m.owns_mem || m.device != dev || m.volta_packed || is_float_qtype(m.qtype)) return;
+            if (m.nvfp4_prepacked || m.nvfp4_scale != 1.0f || !volta_tc::supported(m.qtype, m.n_in, m.n_out)) {
+                std::fprintf(stderr, "[glimmer] volta_tc: not reordered: type %d, %d x %d\n", m.qtype, m.n_in, m.n_out);
+                ++left;
+                return;
+            }
+            if (!volta_tc::repack(m.qtype, m.d_ptr, m.n_in, m.n_out, ws[dev].stream)) {
+                throw std::runtime_error("volta_tc::repack failed qtype=" + std::to_string(m.qtype));
+            }
+            m.volta_packed = true;
+            ++packed;
+        };
+        for (auto& lw : model.layers) {
+            const bool stacked = lw.wkv.d_ptr != nullptr;
+            for (GpuMatrix* m : {&lw.wq, &lw.wk, &lw.wv, &lw.wkv, &lw.wgate, &lw.wo, &lw.wffn_gate, &lw.wffn_up, &lw.wffn_down}) one(*m);
+            if (stacked && lw.wkv.volta_packed) {   // views at multiples of 16 rows stay valid
+                if (!lw.wk.owns_mem) lw.wk.volta_packed = true;
+                if (!lw.wv.owns_mem) lw.wv.volta_packed = true;
+            }
+        }
+        const bool same_head = model.output_weight_draft.d_ptr == model.output_weight.d_ptr;
+        one(model.output_weight);
+        if (same_head) model.output_weight_draft.volta_packed = model.output_weight.volta_packed;
+        else one(model.output_weight_draft);
+        for (auto& dl : model.df_layers) {
+            for (GpuMatrix* m : {&dl.wq, &dl.wk, &dl.wv, &dl.wo, &dl.wffn_gate, &dl.wffn_up, &dl.wffn_down,
+                                 &dl.attn_conv_proj, &dl.ffn_conv_proj}) one(*m);
+        }
+        one(model.df_fc);
+        one(model.df_sel_hidden);
+        std::fprintf(stderr, "[glimmer] volta_tc: %d matrices reordered in place for FP16 tensor cores, %d left on the INT8 path (%.0f ms)\n",
+                     packed, left, (now_sec() - t0) * 1000.0);
+        cudaSetDevice(0);
+    }
 
     void repack_model_nvfp4_weights_blackwell() {
         if (!use_fp8_prefill) return;
@@ -2858,7 +2992,17 @@ struct GlimmerEngine::Impl {
         const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 &&
                                prof_op_cat >= 0 && prof_op_cat < 8 && T == prof_op_t_filter;
         if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
+        const bool vp = vprof_on && T > 64;
+        double vt0 = 0.0;
+        if (vp) {
+            cudaStreamSynchronize(w.stream);
+            vt0 = now_sec();
+        }
         project_inner(w, mat, x_f32, y_f32, T, reuse_q8_1, is_batched_decode);
+        if (vp) {
+            cudaStreamSynchronize(w.stream);
+            vprof[0] += now_sec() - vt0;
+        }
         if (time_this) {
             cudaEventRecord(ev_op1.get(), w.stream);
             cudaEventSynchronize(ev_op1.get());
@@ -2884,6 +3028,28 @@ struct GlimmerEngine::Impl {
         const int K = mat.n_in;
         const int N = mat.n_out;
         const int qt = mat.qtype;
+
+        if (mat.volta_packed && T > 64) {   // prompt chunks: rows unpacked to FP16 + cuBLAS GEMM
+            if (w.x_f16_fmt != ActBufFormat::Fp16) {
+                kernels::k_f32_to_f16<<<(T * K + 255) / 256, 256, 0, w.stream>>>(x_f32, w.x_f16, T * K);
+                w.x_f16_fmt = ActBufFormat::Fp16;
+                w.q8_1_valid = false;   // same buffer
+            }
+            if (volta_tc::project_gemm(w.cublas, qt, mat.d_ptr, w.x_f16, y_f32, K, N, T, w.stream)) return;
+            // no memory for the unpacked rows: the tiled kernel below takes any T
+        }
+        if (mat.volta_packed) {
+            // x_f32 is always filled here: the epilogues that write only Q8_1 check volta_packed of the matrix they feed.
+            if (w.x_f16_fmt != ActBufFormat::VoltaTile) {
+                volta_tc::tile_x(x_f32, w.x_f16, K, T, w.stream);
+                w.x_f16_fmt = ActBufFormat::VoltaTile;
+                w.q8_1_valid = false;   // same buffer
+            }
+            if (!volta_tc::project(qt, mat.d_ptr, w.x_f16, y_f32, K, N, T, w.stream)) {
+                throw std::runtime_error("volta_tc::project failed qtype=" + std::to_string(qt));
+            }
+            return;
+        }
 
         // 1. Float matrices: F32 (0), F16 (1), BF16 (30) — with safe pre-SM80 tiled widening for BF16!
         if (is_float_qtype(qt)) {
@@ -3442,6 +3608,7 @@ struct GlimmerEngine::Impl {
         }
         const bool can_fused_swiglu_gemv =
             (T >= 1 && T <= 3 &&
+             !lw.wffn_gate.volta_packed && !lw.wffn_up.volta_packed && !lw.wffn_down.volta_packed &&
              !lw.wffn_gate.nvfp4_prepacked && !lw.wffn_up.nvfp4_prepacked &&
              !lw.wffn_down.nvfp4_prepacked &&
              !is_float_qtype(lw.wffn_gate.qtype) && !is_float_qtype(lw.wffn_up.qtype) &&
@@ -3925,13 +4092,14 @@ struct GlimmerEngine::Impl {
 
     void run_solo_attention(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                             int T, bool use_rope, int sw_win, int kv_cap,
-                            KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale) {
+                            KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale, bool compute_only = false) {
         const auto& cfg = model.cfg;
         void* ck_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_k[l]) : static_cast<void*>(w.cache_k8[l]);
         void* cv_ptr = (lkv == KvMode::Fp16) ? static_cast<void*>(w.cache_v[l]) : static_cast<void*>(w.cache_v8[l]);
 
         // 1. QK-norm + RoPE + KV write.
-        if (kv_stacked) {
+        if (compute_only) {
+        } else if (kv_stacked) {
             kernels::launch_qk_norm_rope_kv_stacked(
                 lfmt, w.q, w.k, lw.q_norm.d_ptr, lw.k_norm.d_ptr,
                 ck_ptr, cv_ptr, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim,
@@ -3982,6 +4150,65 @@ struct GlimmerEngine::Impl {
 
         // 2. Attention compute (419-TFLOPS FA2 TC prefill / 16:1 GQA TC Split-K / fallbacks).
         const bool gqa16_std = (cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128);
+        // Volta: both products of attention on the FP16 tensor cores (glimmer_volta_attn.cuh), for the positions of a round, a wide check
+        // and a prompt chunk alike. GLIMMER_VOLTA_TC_ATTN=0 turns it off; =2 also runs the older kernels and prints the difference (their
+        // result stays in use; not inside a captured graph).
+        static const int volta_tc_attn = std::getenv("GLIMMER_VOLTA_TC_ATTN") ? std::atoi(std::getenv("GLIMMER_VOLTA_TC_ATTN")) : 1;
+        std::vector<float> tc_dbg;
+        if (volta_tc_attn != 0 && gqa16_std && use_kv_split && w.kv_part_o != nullptr && volta_attn::available(w.sm_major, w.sm_minor) &&
+            volta_attn::supports_kv_fmt(static_cast<int>(lfmt)) &&
+            volta_attn::launch(static_cast<int>(lfmt), w.q, ck_ptr, cv_ptr, w.attn_out, w.kv_part_o, w.kv_part_m, w.kv_part_l,
+                               kMaxDraft * DeviceWorkspace::kMaxKvSplits, w.d_pos, T, cfg.n_head, cfg.n_kv, cfg.head_dim, sw_win, kv_cap, true,
+                               attn_scale, w.stream)) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (volta_tc_attn != 2 || cudaStreamIsCapturing(w.stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) return;
+            tc_dbg.resize(static_cast<size_t>(T) * static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(tc_dbg.data(), w.attn_out, tc_dbg.size() * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        }
+        // Volta, a wide check of 17..64 positions (copied text): the FP32 prefill kernels below take about 15 times the time of a
+        // 16-position check there, so the positions go through the split kernels 16 at a time. The keys and values of all T
+        // positions are already written; each part reads the cache up to its own positions.
+        static const bool volta_wide_attn = std::getenv("GLIMMER_VOLTA_WIDE_ATTN") == nullptr || std::atoi(std::getenv("GLIMMER_VOLTA_WIDE_ATTN")) != 0;
+        if (volta_wide_attn && tc_dbg.empty() && !compute_only && w.sm_major == 7 && w.sm_minor == 0 && T > kMaxDraft && T <= kMaxSoloVerify && gqa16_std &&
+            use_kv_split && w.kv_part_o != nullptr) {
+            if (!w.d_pos_chunk) w.d_pos_chunk = w.alloc<int>(static_cast<size_t>((kMaxSoloVerify + kMaxDraft - 1) / kMaxDraft));
+            float* const q0 = w.q;
+            float* const o0 = w.attn_out;
+            int* const p0 = w.d_pos;
+            const size_t per_tok = static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
+            for (int c = 0; c * kMaxDraft < T; ++c) {
+                const int t0 = c * kMaxDraft, tc = std::min(kMaxDraft, T - t0);
+                k_add_int<<<1, 1, 0, w.stream>>>(w.d_pos_chunk + c, p0, t0);
+                w.q = q0 + static_cast<size_t>(t0) * per_tok;
+                w.attn_out = o0 + static_cast<size_t>(t0) * per_tok;
+                w.d_pos = w.d_pos_chunk + c;
+                run_solo_attention(w, l, lw, tc, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale, /*compute_only=*/true);
+            }
+            w.q = q0;
+            w.attn_out = o0;
+            w.d_pos = p0;
+            static const bool wide_check = std::getenv("GLIMMER_VOLTA_WIDE_ATTN") && std::atoi(std::getenv("GLIMMER_VOLTA_WIDE_ATTN")) == 2;
+            if (!wide_check) return;
+            // debug: the same positions through the prefill kernels, compared on the host
+            const size_t n = static_cast<size_t>(T) * per_tok;
+            std::vector<float> a(n), b(n);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(a.data(), o0, n * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+            run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale, /*compute_only=*/true);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(b.data(), o0, n * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            double md = 0.0, mv = 0.0, sd = 0.0, sv = 0.0;
+            int worst_t = 0;
+            for (size_t i = 0; i < n; ++i) {
+                const double d = std::fabs(static_cast<double>(a[i]) - b[i]);
+                if (d > md) { md = d; worst_t = static_cast<int>(i / per_tok); }
+                mv = std::max(mv, std::fabs(static_cast<double>(b[i])));
+                sd += d * d; sv += static_cast<double>(b[i]) * b[i];
+            }
+            std::fprintf(stderr, "[wide-attn] layer %d T %d win %d: max diff %.5f at position %d, max value %.3f, relative rms %.6f\n", l, T, sw_win, md,
+                         worst_t, mv, std::sqrt(sd / std::max(sv, 1e-30)));
+            return;
+        }
         const bool do_split = use_kv_split && w.kv_part_o != nullptr && T >= 1 && T <= kMaxDraft && gqa16_std;
         const int bw_big_t1_splits = (w.sm_major >= 12 && w.sm_count >= 128 &&
                                       fatc::available(w.sm_major, w.sm_minor) &&
@@ -4050,6 +4277,25 @@ struct GlimmerEngine::Impl {
                         w.kv_part_o, w.kv_part_m, w.kv_part_l, w.attn_out,
                         T, cfg.n_head, cfg.head_dim, splits, splits, w.stream);
                 }
+                return;
+            }
+        }
+
+        // Volta prompt chunks: attention through cuBLAS FP16 tensor-core GEMMs (the FP32 kernels below take most of the prefill time there).
+        static const bool volta_attn = std::getenv("GLIMMER_VOLTA_ATTN") == nullptr || std::atoi(std::getenv("GLIMMER_VOLTA_ATTN")) != 0;
+        if (volta_attn && tc_dbg.empty() && T > 64 && gqa16_std && w.sm_major == 7 && w.sm_minor == 0 && host_pos_T == T) {
+            const __half* ak = nullptr;
+            const __half* av = nullptr;
+            bool have = false;
+            if (lkv == KvMode::Fp16) {
+                ak = w.cache_k[l];
+                av = w.cache_v[l];
+                have = true;
+            } else if (lkv == KvMode::Q4_1 && kv_cap <= 0) {
+                have = volta_tc::stage_q4_1(w.cache_k8[l], w.cache_v8[l], host_pos0 + T, cfg.n_kv, &ak, &av, w.stream);
+            }
+            if (have && volta_tc::attention(w.cublas, w.q, ak, av, w.attn_out, host_pos0, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale,
+                                            w.stream)) {
                 return;
             }
         }
@@ -4241,6 +4487,21 @@ struct GlimmerEngine::Impl {
                 }
                 break;
             }
+        }
+        if (!tc_dbg.empty()) {   // GLIMMER_VOLTA_TC_ATTN=2: the tensor-core result against the FP32 one just computed (which stays in use)
+            std::vector<float> ref(tc_dbg.size());
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ref.data(), w.attn_out, ref.size() * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            double md = 0.0, mv = 0.0, sd = 0.0, sv = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = std::fabs(static_cast<double>(tc_dbg[i]) - ref[i]);
+                md = std::max(md, d);
+                mv = std::max(mv, std::fabs(static_cast<double>(ref[i])));
+                sd += d * d;
+                sv += static_cast<double>(ref[i]) * ref[i];
+            }
+            std::fprintf(stderr, "[tc-attn] layer %d T %d win %d pos %d: max diff %.5f, max value %.3f, relative rms %.6f\n", l, T, sw_win, host_pos0, md, mv,
+                         std::sqrt(sd / std::max(sv, 1e-30)));
         }
     }
 
@@ -4437,6 +4698,7 @@ struct GlimmerEngine::Impl {
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += 4; qtype_stats[12].bytes += btot;
                 }
             } else if (kv_stacked && T >= 1 && T <= 3 && !prof_ops_active &&
+                       !lw.wq.volta_packed && !lw.wkv.volta_packed && !lw.wgate.volta_packed &&
                        !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                        !is_float_qtype(lw.wq.qtype) && !is_float_qtype(lw.wkv.qtype) && !is_float_qtype(lw.wgate.qtype) &&
                        lw.wq.nvfp4_scale == 1.0f && lw.wkv.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
@@ -4467,7 +4729,17 @@ struct GlimmerEngine::Impl {
 
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
+            const bool vp_attn = vprof_on && T > 64;
+            double vt_attn = 0.0;
+            if (vp_attn) {
+                cudaStreamSynchronize(w.stream);
+                vt_attn = now_sec();
+            }
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
+            if (vp_attn) {
+                cudaStreamSynchronize(w.stream);
+                vprof[use_rope ? 1 : 2] += now_sec() - vt_attn;
+            }
 
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
@@ -4624,7 +4896,10 @@ struct GlimmerEngine::Impl {
                                            static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
                                            cudaMemcpyHostToDevice, ws[0].stream));
         note_target_kv_write(pos0, T);
+        host_pos0 = pos0;
+        host_pos_T = T;
         forward_target_body(T, logit_mode, capture_taps);
+        host_pos_T = 0;
     }
 
     void forward_target(const int32_t* token_ids, int T, int pos0,
@@ -4700,7 +4975,22 @@ struct GlimmerEngine::Impl {
                 }
             }
         }
+        const bool vp = vprof_on && T > 64;
+        double vt0 = 0.0;
+        if (vp) {
+            cudaStreamSynchronize(ws[0].stream);
+            vt0 = now_sec();
+            vprof[0] = vprof[1] = vprof[2] = 0.0;
+        }
+        host_pos0 = pos0;   // only this eager call (T > 64 has no graph) may use the host position
+        host_pos_T = T;
         run_target();
+        host_pos_T = 0;
+        if (vp) {
+            cudaStreamSynchronize(ws[0].stream);
+            std::fprintf(stderr, "[VPROF] pos %d T %d: %.0f ms, projections %.0f, attention window %.0f, attention full %.0f\n", pos0, T,
+                         (now_sec() - vt0) * 1e3, vprof[0] * 1e3, vprof[1] * 1e3, vprof[2] * 1e3);
+        }
     }
 
     void ensure_kv_mapped(int needed_tokens) {
@@ -4859,6 +5149,212 @@ struct GlimmerEngine::Impl {
         kernels::k_apply_penalties_sparse<<<(n_entries_i + 255) / 256, 256, 0, w.stream>>>(
             w.logits, vocab, d_pen_rows, d_pen_ids, d_pen_cnts, n_entries_i,
             opts.penalty_repeat, opts.penalty_freq, opts.penalty_present);
+    }
+
+    // Margin ("lenient") acceptance, off unless GLIMMER_MARGIN > 0: a drafted token whose logit is within the margin of the best
+    // one is kept although it is not the model's own choice, so answers can differ from exact decoding. Guards against
+    // drafter-driven loops: no kept token may complete a 4-token sequence already written, GLIMMER_MARGIN_COOLDOWN own-choice
+    // tokens must follow a kept one, margin <= 1 after 3,000 tokens of an answer and exact after 10,000.
+    float margin_logits = std::getenv("GLIMMER_MARGIN") ? static_cast<float>(std::atof(std::getenv("GLIMMER_MARGIN"))) : 0.0f;
+    int margin_cooldown = std::getenv("GLIMMER_MARGIN_COOLDOWN") ? std::atoi(std::getenv("GLIMMER_MARGIN_COOLDOWN")) : 2;
+    int margin_since = 1000;
+    int margin_kept = 0;
+    // Repetition rule, GLIMMER_MARGIN_REP (default 24, 0 = off): each written token that completes a 4-token sequence the answer
+    // already holds adds 1 to a score, any other takes 2 off (kept in 0..2 x limit). While the score is at the limit or above -
+    // more than two thirds of the recent tokens repeat, as in a list or an enumeration - decoding is exact: there a single kept
+    // token can start a loop that the model then continues as its own choice, which no check on kept tokens can stop.
+    int margin_rep_limit = std::getenv("GLIMMER_MARGIN_REP") ? std::max(0, std::atoi(std::getenv("GLIMMER_MARGIN_REP"))) : 24;
+    int margin_rep_score = 0;
+    int margin_log = std::getenv("GLIMMER_MARGIN_LOG") ? std::atoi(std::getenv("GLIMMER_MARGIN_LOG")) : 0;
+    long long margin_rep_exact = 0;   // rounds made exact by the rule
+    int32_t* d_margin_ids = nullptr;
+    float* d_margin_gap = nullptr;
+    int32_t* d_cond_hist = nullptr;   // on-GPU loop: the answer's latest tokens
+    static constexpr int kCondHist = 8192, kCondHistCap = 2 * kCondHist;
+
+    void ensure_margin_buffers(DeviceWorkspace& w) {
+        if (!d_margin_ids) {
+            d_margin_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
+            d_margin_gap = w.alloc<float>(static_cast<size_t>(kMaxSoloVerify));
+        }
+        if (!d_cond_hist) d_cond_hist = w.alloc<int32_t>(static_cast<size_t>(kCondHistCap));
+    }
+    // Margin acceptance inside the on-GPU loop needs the verify logits, which the bit-plane head never forms.
+    bool cond_loop_margin_ok() const noexcept { return margin_logits <= 0.0f || !use_bitplane_head; }
+    // Captured after the verify body of the on-GPU loop: the gaps its accept kernel reads.
+    void emit_cond_margin_gap(DeviceWorkspace& w) {
+        if (margin_logits <= 0.0f || use_bitplane_head) return;
+        k_draft_gap<<<static_cast<unsigned>(condloop::kDraftOffer), 256, 0, w.stream>>>(
+            w.logits, w.df_ids + 1, d_margin_gap, model.cfg.vocab_size, model.cfg.logit_scale, model.cfg.logit_softcap);
+    }
+    std::vector<int32_t> margin_hist;
+
+    bool margin_repeats(int32_t next) const {
+        const size_t n = margin_hist.size(), lo = n > 8192 ? n - 8192 : 0;
+        if (n < 4) return false;
+        for (size_t i = lo; i + 3 < n; ++i) {
+            if (margin_hist[i + 3] == next && margin_hist[i] == margin_hist[n - 3] && margin_hist[i + 1] == margin_hist[n - 2] &&
+                margin_hist[i + 2] == margin_hist[n - 1]) return true;
+        }
+        return false;
+    }
+
+    // Loop breaker (GLIMMER_LOOP_BREAK=0 turns it off). A greedy answer can fall into a cycle that the model then continues as its
+    // own first choice for ever: the same lines again and again until the token limit. The answer's tokens are watched for a period
+    // p <= 512 that has repeated for max(2p, 64) tokens (three copies in a row). From then on each checked position whose second
+    // choice is within tau logits of the first takes the second choice, once; tau starts at 0.5 and grows by 1 per 256 repeated
+    // tokens, so text the model is sure about (a requested copy, a table) is left alone for a long time while a real loop is left
+    // at the first place where the model itself was nearly undecided. Nothing changes in an answer that never repeats like that.
+    // It acts only inside the model's private reasoning (a message whose header names "self"), never in the text for the user,
+    // where a repetition can be what was asked for (a requested 150-line copy has first choices only 8 to 12 logits ahead).
+    bool loop_break_on = !(std::getenv("GLIMMER_LOOP_BREAK") && std::atoi(std::getenv("GLIMMER_LOOP_BREAK")) == 0);
+    static constexpr int kLoopMaxPeriod = 512, kLoopMinSpan = 64;
+    float loop_slope = std::getenv("GLIMMER_LOOP_SLOPE") ? static_cast<float>(std::atof(std::getenv("GLIMMER_LOOP_SLOPE"))) : 1.0f / 64.0f;
+    // Muse message framing: <|start|>assistant to=self<|message|>reasoning<|eom|><|start|>assistant to=user<|message|>answer<|eot|>
+    static constexpr int32_t kTokStart = 200022, kTokMessage = 200023, kTokEom = 200007, kTokSelfA = 19669, kTokSelfB = 2540, kTokSelfC = 1154;
+    bool loop_in_header = true, loop_hdr_self = false, loop_thinking = false;
+    bool loop_log = std::getenv("GLIMMER_LOOP_LOG") != nullptr;
+    std::vector<int32_t> loop_hist;
+    std::vector<int32_t> loop_run = std::vector<int32_t>(static_cast<size_t>(kLoopMaxPeriod + 1), 0);
+    int loop_period = 0, loop_span = 0, loop_breaks = 0;
+    int32_t* d_top2_ids = nullptr;
+    float* d_top2_gap = nullptr;
+
+    void loop_clear_runs() {
+        std::fill(loop_run.begin(), loop_run.end(), 0);
+        loop_period = 0;
+        loop_span = 0;
+    }
+    void loop_reset() {
+        loop_hist.clear();
+        loop_clear_runs();
+        loop_breaks = 0;
+        loop_in_header = true;   // an answer starts right after "<|start|>assistant"
+        loop_hdr_self = false;
+        loop_thinking = false;
+    }
+    bool loop_active() const noexcept { return loop_period > 0 && loop_thinking; }
+    void loop_push(int32_t t) {
+        if (!loop_break_on) return;
+        if (t == kTokStart || t == kTokEom) {
+            loop_in_header = true;
+            loop_hdr_self = false;
+            loop_thinking = false;
+            loop_clear_runs();
+        } else if (t == kTokMessage) {
+            loop_thinking = loop_hdr_self;
+            loop_in_header = false;
+            if (loop_log) std::fprintf(stderr, "[loop] message starts at answer token %zu, reasoning=%d\n", loop_hist.size(), loop_thinking ? 1 : 0);
+            loop_clear_runs();
+        } else if (loop_in_header && (t == kTokSelfA || t == kTokSelfB || t == kTokSelfC)) {
+            loop_hdr_self = true;
+        }
+        loop_hist.push_back(t);
+        const int n = static_cast<int>(loop_hist.size());
+        const int pmax = std::min(kLoopMaxPeriod, n - 1);
+        loop_period = 0;
+        loop_span = 0;
+        for (int p = 1; p <= pmax; ++p) {
+            int32_t& r = loop_run[static_cast<size_t>(p)];
+            r = (loop_hist[static_cast<size_t>(n - 1)] == loop_hist[static_cast<size_t>(n - 1 - p)]) ? r + 1 : 0;
+            if (loop_period == 0 && r >= std::max(2 * p, kLoopMinSpan)) {
+                loop_period = p;
+                loop_span = r;
+            }
+        }
+    }
+    // In a detected loop: verified[r] (the model's own token after `r` accepted drafts) becomes the row's second choice at the
+    // first row r <= accepted where that choice is within tau. Returns true if it changed the round.
+    bool loop_try_break(std::vector<int32_t>& verified, int& accepted, bool raw_logits) {
+        if (!loop_active()) return false;
+        const auto& cfg = model.cfg;
+        auto& w = ws[model.num_gpus - 1];
+        const int rows = accepted + 1;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(w.dev));
+        if (!d_top2_ids) {
+            d_top2_ids = w.alloc<int32_t>(static_cast<size_t>(kMaxSoloVerify));
+            d_top2_gap = w.alloc<float>(static_cast<size_t>(kMaxSoloVerify));
+        }
+        std::vector<int32_t> id2(static_cast<size_t>(rows));
+        std::vector<float> gap(static_cast<size_t>(rows));
+        k_top2<<<static_cast<unsigned>(rows), 256, 0, w.stream>>>(w.logits, d_top2_ids, d_top2_gap, cfg.vocab_size,
+                                                                  raw_logits ? cfg.logit_scale : 0.0f, cfg.logit_softcap);
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(id2.data(), d_top2_ids, id2.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(gap.data(), d_top2_gap, gap.size() * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+        const float tau = 0.5f + static_cast<float>(loop_span) * loop_slope;
+        if (loop_log) {
+            float lo = INFINITY;
+            for (float g : gap) lo = std::min(lo, g);
+            std::fprintf(stderr, "[loop] period %d span %d rows %d smallest gap %.2f limit %.2f\n", loop_period, loop_span, rows, lo, tau);
+        }
+        for (int r = 0; r < rows; ++r) {
+            const int32_t alt = id2[static_cast<size_t>(r)];
+            if (alt < 0 || alt == cfg.eos_id || alt == cfg.eot_id || !(gap[static_cast<size_t>(r)] < tau)) continue;
+            std::fprintf(stderr, "[glimmer] loop breaker: period %d repeated for %d tokens; at answer token %zu took the second choice "
+                                 "%d instead of %d (%.2f logits below, limit %.2f)\n",
+                         loop_period, loop_span, loop_hist.size() + static_cast<size_t>(r), alt, verified[static_cast<size_t>(r)],
+                         gap[static_cast<size_t>(r)], tau);
+            verified[static_cast<size_t>(r)] = alt;
+            accepted = r;
+            ++loop_breaks;
+            loop_clear_runs();
+            return true;
+        }
+        return false;
+    }
+
+    // Appends a written token to the answer's history and updates the repetition score.
+    void margin_push(int32_t t) {
+        if (margin_rep_limit > 0) {
+            margin_rep_score = std::clamp(margin_rep_score + (margin_repeats(t) ? 1 : -2), 0, 2 * margin_rep_limit);
+        }
+        margin_hist.push_back(t);
+    }
+
+    // Extends an exact accept count; verified[i] is the model's own token at position i, draft[i + 1] the drafted one.
+    int extend_with_margin(int W, const std::vector<int32_t>& draft, const std::vector<int32_t>& verified, int accepted, bool raw_logits) {
+        if (margin_logits <= 0.0f) return accepted;
+        const auto& cfg = model.cfg;
+        const size_t base = margin_hist.size();
+        const bool rep_exact = margin_rep_limit > 0 && margin_rep_score >= margin_rep_limit;
+        if (rep_exact) ++margin_rep_exact;
+        for (int i = 0; i < accepted; ++i) margin_push(draft[static_cast<size_t>(i + 1)]);
+        margin_since += accepted;
+        const float margin = (base >= 10000 || rep_exact) ? 0.0f : base >= 3000 ? std::min(margin_logits, 1.0f) : margin_logits;
+        std::vector<float> gap;
+        while (margin > 0.0f && accepted < W - 1) {
+            const int32_t d = draft[static_cast<size_t>(accepted + 1)];
+            const bool own = d == verified[static_cast<size_t>(accepted)];
+            if (!own) {
+                if (margin_since < margin_cooldown || d == cfg.eos_id || d == cfg.eot_id || margin_repeats(d)) break;
+                if (gap.empty()) {
+                    auto& w = ws[model.num_gpus - 1];
+                    gap.resize(static_cast<size_t>(W - 1));
+                    GLIMMER_CUDA_CHECK(cudaSetDevice(w.dev));
+                    ensure_margin_buffers(w);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(d_margin_ids, draft.data() + 1, gap.size() * sizeof(int32_t), cudaMemcpyHostToDevice, w.stream));
+                    k_draft_gap<<<static_cast<unsigned>(W - 1), 256, 0, w.stream>>>(
+                        w.logits, d_margin_ids, d_margin_gap, cfg.vocab_size, raw_logits ? cfg.logit_scale : 0.0f, cfg.logit_softcap);
+                    GLIMMER_CUDA_CHECK(cudaMemcpyAsync(gap.data(), d_margin_gap, gap.size() * sizeof(float), cudaMemcpyDeviceToHost, w.stream));
+                    GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+                }
+                if (!(gap[static_cast<size_t>(accepted)] <= margin)) break;
+                if (margin_log >= 2) {
+                    std::fprintf(stderr, "[margin-keep] at=%zu draft=%d own=%d gap=%.2f score=%d\n", margin_hist.size(), d,
+                                 verified[static_cast<size_t>(accepted)], gap[static_cast<size_t>(accepted)], margin_rep_score);
+                }
+                margin_since = 0;
+                ++margin_kept;
+            } else {
+                ++margin_since;
+            }
+            margin_push(d);
+            ++accepted;
+        }
+        margin_push(verified[static_cast<size_t>(accepted)]);
+        ++margin_since;
+        return accepted;
     }
 
     std::vector<int32_t> read_argmax_ids(int count) {
@@ -5123,6 +5619,7 @@ struct GlimmerEngine::Impl {
             const bool qkv_quant = !is_float_qtype(dl.wq.qtype) && !is_float_qtype(dl.wk.qtype) &&
                                    !is_float_qtype(dl.wv.qtype) && ((H & 31) == 0) &&
                                    !dl.wq.nvfp4_prepacked && !dl.wk.nvfp4_prepacked && !dl.wv.nvfp4_prepacked &&
+                                   !dl.wq.volta_packed && !dl.wk.volta_packed && !dl.wv.volta_packed &&
                                    !will_use_fp4_tc(w, dl.wq, M) && !will_use_fp4_tc(w, dl.wk, M) &&
                                    !will_use_fp4_tc(w, dl.wv, M);
             kernels::launch_dflash_conv_q8_1(
@@ -5205,6 +5702,7 @@ struct GlimmerEngine::Impl {
             const bool gu_quant = !is_float_qtype(dl.wffn_gate.qtype) && !is_float_qtype(dl.wffn_up.qtype) &&
                                   ((H & 31) == 0) &&
                                   !dl.wffn_gate.nvfp4_prepacked && !dl.wffn_up.nvfp4_prepacked &&
+                                  !dl.wffn_gate.volta_packed && !dl.wffn_up.volta_packed &&
                                   !will_use_fp4_tc(w, dl.wffn_gate, M) && !will_use_fp4_tc(w, dl.wffn_up, M);
             kernels::launch_dflash_conv_q8_1(
                 w.df_norm, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -5217,7 +5715,7 @@ struct GlimmerEngine::Impl {
             }
 
             const bool dn_quant = !is_float_qtype(dl.wffn_down.qtype) && ((I & 31) == 0) &&
-                                  !dl.wffn_down.nvfp4_prepacked &&
+                                  !dl.wffn_down.nvfp4_prepacked && !dl.wffn_down.volta_packed &&
                                   !will_use_fp4_tc(w, dl.wffn_down, M);
             if (ada_sm89::is_ada_sm89(w.sm_major, w.sm_minor) && allow_tc16(w) &&
                 gu_quant && dn_quant && w.ffn_q8_1 != nullptr &&
@@ -5272,6 +5770,7 @@ struct GlimmerEngine::Impl {
                                            : model.df_layers[l + 1].attn_norm.d_ptr;
             const int norm_start = last_df ? 1 : 0;
             const bool lm_q8 = last_df && !is_float_qtype(model.output_weight_draft.qtype) &&
+                               !model.output_weight_draft.volta_packed &&
                                !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
             kernels::launch_dflash_conv_add_rmsnorm_q8_1(
                 w.df_x, w.branch, w.df_delta, dl.ffn_conv_base.d_ptr,
@@ -5287,7 +5786,8 @@ struct GlimmerEngine::Impl {
         // Score 15 rows against target LM head: fast 4-bit INT8 TC bit-plane Top-16 when available,
         // else full LM head projection + fused logit epilogue topk16.
         const bool reuse_lm_q8 = !is_float_qtype(model.output_weight_draft.qtype) &&
-                                 !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
+                                 !model.output_weight_draft.volta_packed &&
+                               !model.output_weight_draft.nvfp4_prepacked && ((H & 31) == 0);
         if (!(use_bitplane_head && model.draft_device == (model.num_gpus - 1) &&
               bp_head.draft_topk16_fast(w.df_norm, reuse_lm_q8 ? w.q8_1 : nullptr, 15,
                                         dc.logit_scale, dc.logit_softcap,
@@ -5583,6 +6083,7 @@ struct GlimmerEngine::Impl {
                     kv_buf = w.attn_out;
                 }
             } else if (kv_stacked && B >= 1 && B <= 3 &&
+                !lw.wq.volta_packed && !lw.wkv.volta_packed && !lw.wgate.volta_packed &&
                 !lw.wq.nvfp4_prepacked && !lw.wkv.nvfp4_prepacked && !lw.wgate.nvfp4_prepacked &&
                 !is_float_qtype(lw.wq.qtype) && !is_float_qtype(lw.wkv.qtype) && !is_float_qtype(lw.wgate.qtype) &&
                 lw.wq.nvfp4_scale == 1.0f && lw.wkv.nvfp4_scale == 1.0f && lw.wgate.nvfp4_scale == 1.0f) {
@@ -6836,6 +7337,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         for (auto& s : impl_->op_stats) s = {};
         for (auto& s : impl_->qtype_stats) s = {};
         impl_->prof_op_t_filter = use_dflash ? std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size) : 1;
+        if (const char* e = std::getenv("GLIMMER_PROFILE_OPS_T")) impl_->prof_op_t_filter = std::atoi(e);
         impl_->prof_ops_active = true;
     }
     double prof_draft_s = 0.0, prof_target_s = 0.0, prof_taps_s = 0.0;
@@ -6845,6 +7347,18 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (suffix_active) {
         impl_->suffix.reset(prompt_ids, tok);
     }
+    const bool use_leviathan = opts.temperature > 0.0f && !impl_->use_ze_spec;   // its verdicts are not the model's own tokens
+    if (impl_->margin_logits > 0.0f && std::getenv("GLIMMER_MARGIN_LOG") && impl_->margin_hist.size() > 1) {
+        std::fprintf(stderr, "[glimmer] margin, previous answer: %zu tokens, %d kept, %lld rounds exact by the repetition rule, score %d\n",
+                     impl_->margin_hist.size(), impl_->margin_kept, impl_->margin_rep_exact, impl_->margin_rep_score);
+    }
+    impl_->loop_reset();
+    impl_->loop_push(tok);
+    impl_->margin_hist.assign(1, tok);
+    impl_->margin_since = 1000;
+    impl_->margin_kept = 0;
+    impl_->margin_rep_score = 0;
+    impl_->margin_rep_exact = 0;
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
         impl_->ensure_kv_mapped(pos + 1);
@@ -6876,6 +7390,8 @@ std::vector<int32_t> GlimmerEngine::generate(
         generated.push_back(tok);
         if (pen_on) pen_hist.push_back(tok);
         if (suffix_active) impl_->suffix.commit(1, &tok, -1);
+        if (impl_->margin_logits > 0.0f) impl_->margin_push(tok);
+        impl_->loop_push(tok);
         ++stats.rounds;
         if (on_delta && !on_delta({tok})) return false;
         return true;
@@ -6888,7 +7404,7 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (use_dflash) {
         const int df_verify_w = std::min(impl_->draft_offer_k + 1, impl_->model.df_cfg.block_size);
         const bool can_cond_loop =
-            condloop::available() && greedy_fast && !impl_->has_cpu_ffn &&
+            condloop::available() && greedy_fast && impl_->cond_loop_margin_ok() && !impl_->has_cpu_ffn &&
             !impl_->model.selector_on_host && impl_->can_gpu_embed() && impl_->model.num_gpus == 1 &&
             !impl_->paged_batch_active && df_verify_w == condloop::kBlockSize &&
             !prof && !impl_->prof_ops_active &&
@@ -6956,7 +7472,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             // CUDA 12.4+/13.0 Conditional Graph Speculative Loop: when SuffixDrafter has no high-confidence hit,
             // launch the device-side While loop directly (zero per-round host launch overhead!) in adaptive bursts
             // so SuffixDrafter still catches emergent generated repetition every 4..12 rounds.
-            if (!from_suffix && can_cond_loop && rem_gen >= 16 &&
+            if (!from_suffix && can_cond_loop && rem_gen >= 16 && !impl_->loop_active() &&
                 (impl_->cond_loop.ready() ||
                  (impl_->graph_draft_state >= 1 &&
                   impl_->graph_greedy_taps_state[width_to_graph_idx(condloop::kBlockSize)] >= 1))) {
@@ -6964,6 +7480,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                     impl_->cond_loop_tried = true;
                     auto& tw = impl_->ws[0];
                     GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+                    if (impl_->margin_logits > 0.0f) impl_->ensure_margin_buffers(tw);
                     kernels::k_set_int<<<1, 1, 0, tw.stream>>>(tw.d_pos, pos);
                     impl_->ingest_draft_taps_body(condloop::kBlockSize);
                     GLIMMER_CUDA_CHECK(cudaStreamSynchronize(tw.stream));
@@ -6986,6 +7503,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                     };
                     auto emit_verify = [&]() {
                         impl_->target_verify16_body_gpu();
+                        impl_->emit_cond_margin_gap(tw);
                     };
                     auto emit_tap_ingest = [&]() {
                         impl_->ingest_draft_taps_body(condloop::kBlockSize);
@@ -7028,6 +7546,26 @@ std::vector<int32_t> GlimmerEngine::generate(
                     cs.sw_win = impl_->draft_sw_win;
                     cs.min_remaining_round = 2;
                     cs.max_rounds = suffix_active ? ((suffix_miss_streak >= 2) ? 12 : 4) : 0;
+                    const bool cond_margin = impl_->margin_logits > 0.0f;
+                    if (cond_margin) {   // the loop applies the margin rules itself; it gets the answer's latest tokens
+                        const auto& mh = impl_->margin_hist;
+                        const size_t keep = std::min<size_t>(mh.size(), static_cast<size_t>(Impl::kCondHist));
+                        impl_->ensure_margin_buffers(impl_->ws[0]);
+                        if (keep > 0) {
+                            GLIMMER_CUDA_CHECK(cudaMemcpy(impl_->d_cond_hist, mh.data() + (mh.size() - keep), keep * sizeof(int32_t),
+                                                          cudaMemcpyHostToDevice));
+                        }
+                        cs.margin = impl_->margin_logits;
+                        cs.margin_cooldown = impl_->margin_cooldown;
+                        cs.margin_since = impl_->margin_since;
+                        cs.rep_limit = impl_->margin_rep_limit;
+                        cs.rep_score = impl_->margin_rep_score;
+                        cs.hist_base = static_cast<int32_t>(mh.size() - keep);
+                        cs.hist_n = static_cast<int32_t>(keep);
+                        cs.hist_cap = Impl::kCondHistCap;
+                        cs.hist = impl_->d_cond_hist;
+                        cs.gap = impl_->d_margin_gap;
+                    }
                     bool user_cancelled = false;
                     std::vector<int32_t> burst_toks;
                     if (suffix_active) burst_toks.reserve(192u);
@@ -7036,6 +7574,8 @@ std::vector<int32_t> GlimmerEngine::generate(
                         cs, impl_->ws[0].stream,
                         [&](int32_t t) -> bool {
                             generated.push_back(t);
+                            if (cond_margin) impl_->margin_hist.push_back(t);
+                            impl_->loop_push(t);
                             if (suffix_active) burst_toks.push_back(t);
                             tok = t;
                             if (on_delta && !on_delta({t})) {
@@ -7044,8 +7584,14 @@ std::vector<int32_t> GlimmerEngine::generate(
                             }
                             return true;
                         },
-                        [&]() -> bool { return user_cancelled; },
+                        [&]() -> bool { return user_cancelled || impl_->loop_active(); },   // a loop is handled by the host rounds
                         &rerr);
+                    if (ran && cond_margin) {
+                        impl_->margin_since = cs.margin_since;
+                        impl_->margin_kept += cs.margin_kept;
+                        impl_->margin_rep_score = cs.rep_score;
+                        impl_->margin_rep_exact += cs.rep_exact_rounds;
+                    }
                     if (ran && cs.produced > 0) {
                         impl_->note_target_kv_write(pos, cs.pos - pos + condloop::kBlockSize);
                         impl_->note_draft_kv_write(pos, cs.df_pos - pos + condloop::kBlockSize);
@@ -7097,6 +7643,16 @@ std::vector<int32_t> GlimmerEngine::generate(
                     verified = impl_->verify_tokens_leviathan(W, opts, rng, static_cast<uint32_t>(stats.rounds), accepted);
                 }
             }
+            const bool loop_broke = greedy_fast && impl_->loop_try_break(verified, accepted, true);
+            if (loop_broke) {
+                if (impl_->margin_logits > 0.0f) {   // the round is exact up to the changed token
+                    for (int i = 0; i < accepted; ++i) impl_->margin_push(draft_ids[static_cast<size_t>(i + 1)]);
+                    impl_->margin_push(verified[static_cast<size_t>(accepted)]);
+                    impl_->margin_since += accepted + 1;
+                }
+            } else if (!use_leviathan) {
+                accepted = impl_->extend_with_margin(W, draft_ids, verified, accepted, greedy_fast);
+            }
             if (from_suffix) stats.suffix_accepted += accepted;
 
             const double t2 = prof ? now_sec() : 0.0;
@@ -7132,6 +7688,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                     step_tokens.push_back(t);
                     if (i < accepted) ++retained_accepted;
                     if (pen_on) pen_hist.push_back(t);
+                    impl_->loop_push(t);
                 }
                 tok = t;
                 if (t == cfg.eos_id || t == cfg.eot_id) { hit_eos = true; break; }
@@ -7216,6 +7773,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 }
             }
 
+            accepted = impl_->extend_with_margin(W, draft_ids, verified, accepted, greedy_fast);
             stats.suffix_accepted += accepted;
             const int commit_n = accepted + 1;
             pos += commit_n;

@@ -5,10 +5,12 @@
 
 #include "glimmer_vision_cuda.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 
@@ -17,6 +19,21 @@ namespace strata::glimmer::vision_cuda {
 namespace {
 
 std::mutex g_vis_mu;
+
+// Card for the picture encoder: GLIMMER_VISION_DEVICE = index among the visible cards (default 0, the model's first card).
+int vision_device() {
+    static const int dev = [] {
+        const char* e = std::getenv("GLIMMER_VISION_DEVICE");
+        int d = e ? std::atoi(e) : 0, n = 0;
+        return (cudaGetDeviceCount(&n) == cudaSuccess && d > 0 && d < n) ? d : 0;
+    }();
+    return dev;
+}
+// Selects that card and returns to the first one, which the engine expects to be current.
+struct VisionDeviceScope {
+    VisionDeviceScope() { (void)cudaSetDevice(vision_device()); }
+    ~VisionDeviceScope() { (void)cudaSetDevice(0); }
+};
 std::unordered_map<const void*, uint16_t*> g_wcache;
 float* g_xd = nullptr;
 float* g_yd = nullptr;
@@ -98,72 +115,40 @@ __global__ void __launch_bounds__(256) bf16_gemm_tiled(
     }
 }
 
-// One ViT encoder layer's bidirectional multi-head self-attention:
-// 8-lane sub-warp owns one (head, query), splitting head_dim <= 128 across 8 lanes x 16 elems.
-__global__ void __launch_bounds__(256) attn_heads_kernel(
-    const float* __restrict__ Q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
-    float* __restrict__ O,
-    int P, int H, int D, float scale) {
-    constexpr int LQ = 8;
-    constexpr int E = 16;
-    const int lane = static_cast<int>(threadIdx.x) & (LQ - 1);
-    const int t = static_cast<int>(blockIdx.x) * (static_cast<int>(blockDim.x) / LQ) +
-                  (static_cast<int>(threadIdx.x) / LQ);
-    const bool active = (t < P);
-    const int tt = active ? t : 0;
-    const int d0 = static_cast<int>(blockIdx.y) * D;
-    const float* qp = Q + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
-
-    float q[E];
-    float o[E];
-#pragma unroll
-    for (int i = 0; i < E; ++i) {
-        q[i] = (lane + LQ * i < D) ? qp[lane + LQ * i] : 0.f;
-        o[i] = 0.f;
+// Row-wise softmax of a P x P score matrix, in place.
+__global__ void __launch_bounds__(256) softmax_rows(float* __restrict__ S, int P) {
+    __shared__ float sm[256];
+    const int tid = static_cast<int>(threadIdx.x);
+    float* row = S + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(P);
+    float m = -INFINITY;
+    for (int i = tid; i < P; i += 256) m = fmaxf(m, row[i]);
+    sm[tid] = m;
+    __syncthreads();
+    for (int n = 128; n > 0; n >>= 1) {
+        if (tid < n) sm[tid] = fmaxf(sm[tid], sm[tid + n]);
+        __syncthreads();
     }
-
-    auto dot = [&](const float* row) {
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) s = fmaf(q[i], row[lane + LQ * i], s);
-        }
-#pragma unroll
-        for (int off = LQ / 2; off > 0; off >>= 1) {
-            s += __shfl_xor_sync(0xffffffffu, s, off, LQ);
-        }
-        return s * scale;
-    };
-
-    float mx = -INFINITY;
-    for (int s = 0; s < P; ++s) {
-        const float d = dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0);
-        if (d > mx) mx = d;
+    const float mx = sm[0];
+    __syncthreads();
+    float a = 0.f;
+    for (int i = tid; i < P; i += 256) {
+        const float e = expf(row[i] - mx);
+        row[i] = e;
+        a += e;
     }
-    float sum = 0.f;
-    for (int s = 0; s < P; ++s) {
-        sum += expf(dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0) - mx);
+    sm[tid] = a;
+    __syncthreads();
+    for (int n = 128; n > 0; n >>= 1) {
+        if (tid < n) sm[tid] += sm[tid + n];
+        __syncthreads();
     }
-    const float inv = (sum > 0.f) ? (1.0f / sum) : 0.0f;
-    for (int s = 0; s < P; ++s) {
-        const float w = expf(dot(K + static_cast<size_t>(s) * static_cast<size_t>(H) + d0) - mx) * inv;
-        const float* row = V + static_cast<size_t>(s) * static_cast<size_t>(H) + d0;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) o[i] = fmaf(w, row[lane + LQ * i], o[i]);
-        }
-    }
-
-    if (active) {
-        float* op = O + static_cast<size_t>(tt) * static_cast<size_t>(H) + d0;
-#pragma unroll
-        for (int i = 0; i < E; ++i) {
-            if (lane + LQ * i < D) op[lane + LQ * i] = o[i];
-        }
-    }
+    const float inv = sm[0] > 0.f ? 1.0f / sm[0] : 0.f;
+    for (int i = tid; i < P; i += 256) row[i] *= inv;
 }
+
+cublasHandle_t g_blas = nullptr;
+float* g_sd = nullptr;
+size_t g_scap = 0;
 
 bool grow_f32_buf(float*& p, size_t& cap, size_t need) {
     if (need <= cap) return true;
@@ -195,7 +180,7 @@ bool linear_bf16(const void* cache_key, const uint16_t* w_bf16_host,
                  int T, bool x_staged) {
     if (!cache_key || !x_host || !y_host || n_in <= 0 || n_out <= 0 || T <= 0) return false;
     std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)cudaSetDevice(0);
+    const VisionDeviceScope on_vision_device;
 
     auto wit = g_wcache.find(cache_key);
     if (wit == g_wcache.end()) {
@@ -252,7 +237,7 @@ bool attention_heads(const float* q_host, const float* k_host,
         return false;
     }
     std::lock_guard<std::mutex> lock(g_vis_mu);
-    (void)cudaSetDevice(0);
+    const VisionDeviceScope on_vision_device;
 
     const size_t n = static_cast<size_t>(P) * static_cast<size_t>(H);
     if (!grow_f32_buf(g_qd, g_qcap, n) || !grow_f32_buf(g_kd, g_kcap, n) ||
@@ -265,11 +250,17 @@ bool attention_heads(const float* q_host, const float* k_host,
         (void)cudaGetLastError();
         return false;
     }
-    constexpr int LQ = 8;
-    constexpr int kThreads = 256;
-    constexpr int kPerBlock = kThreads / LQ;
-    const dim3 grid(static_cast<unsigned>((P + kPerBlock - 1) / kPerBlock), static_cast<unsigned>(n_head));
-    attn_heads_kernel<<<grid, kThreads>>>(g_qd, g_kd, g_vd, g_od, P, H, D, scale);
+    // Per head: scores = scale * Q K^T (P x P), softmax over the keys, output = scores * V.
+    if (!g_blas && cublasCreate(&g_blas) != CUBLAS_STATUS_SUCCESS) { g_blas = nullptr; return false; }
+    if (!grow_f32_buf(g_sd, g_scap, static_cast<size_t>(P) * static_cast<size_t>(P))) return false;
+    const float one = 1.0f, zero = 0.0f;
+    for (int h = 0; h < n_head; ++h) {
+        const int d0 = h * D;
+        // Row-major rows are cuBLAS columns: S^T[key, query] = K_h Q_h^T, O^T = V_h^T S^T.
+        if (cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, P, P, D, &scale, g_kd + d0, H, g_qd + d0, H, &zero, g_sd, P) != CUBLAS_STATUS_SUCCESS) return false;
+        softmax_rows<<<static_cast<unsigned>(P), 256>>>(g_sd, P);
+        if (cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, D, P, P, &one, g_vd + d0, H, g_sd, P, &zero, g_od + d0, H) != CUBLAS_STATUS_SUCCESS) return false;
+    }
     if (cudaGetLastError() != cudaSuccess) return false;
     if (cudaMemcpy(out_host, g_od, n * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
         (void)cudaGetLastError();
@@ -280,6 +271,7 @@ bool attention_heads(const float* q_host, const float* k_host,
 
 void clear_cache() {
     std::lock_guard<std::mutex> lock(g_vis_mu);
+    const VisionDeviceScope on_vision_device;
     for (auto& kv : g_wcache) {
         if (kv.second) (void)cudaFree(kv.second);
     }
@@ -290,6 +282,8 @@ void clear_cache() {
     if (g_kd) { (void)cudaFree(g_kd); g_kd = nullptr; g_kcap = 0; }
     if (g_vd) { (void)cudaFree(g_vd); g_vd = nullptr; g_vcap = 0; }
     if (g_od) { (void)cudaFree(g_od); g_od = nullptr; g_ocap = 0; }
+    if (g_sd) { (void)cudaFree(g_sd); g_sd = nullptr; g_scap = 0; }
+    if (g_blas) { (void)cublasDestroy(g_blas); g_blas = nullptr; }
     g_staged_x = nullptr;
     g_staged_n = 0;
 }

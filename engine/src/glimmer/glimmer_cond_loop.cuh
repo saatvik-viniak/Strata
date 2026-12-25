@@ -73,6 +73,23 @@ struct alignas(64) CondLoopState {
     int32_t max_rounds = 0;          // optional per-run round cap (> 0 enables burst mode alongside SuffixDrafter)
     int32_t max_output_tokens = 0;   // capacity of out_tokens buffer
     int32_t* out_tokens = nullptr;   // device-mapped pointer to pinned token output array
+
+    // Margin acceptance (off while margin <= 0): a drafted token whose logit is within `margin` of the model's own choice is kept.
+    float margin = 0.0f;             // logit margin; lowered to 1 after 3,000 tokens of an answer and to 0 after 10,000
+    int32_t margin_cooldown = 0;     // own-choice tokens that must follow a kept token before the next one
+    int32_t margin_since = 0;        // tokens since the last kept one (in/out)
+    int32_t margin_kept = 0;         // tokens kept by margin during this run() (out)
+    int32_t hist_base = 0;           // tokens of the answer that precede hist[0]
+    int32_t hist_n = 0;              // tokens in hist (in/out)
+    int32_t hist_cap = 0;            // capacity of hist; the loop returns to the host before it is full
+    int32_t* hist = nullptr;         // device buffer: the answer's latest tokens, for the repeat guard
+    const float* gap = nullptr;      // [kDraftOffer] per verify row: best logit minus the drafted token's logit
+    // Repetition score: +1 for a written token that completes a 4-token sequence the answer already holds, -2 for one that does
+    // not, kept in 0..2*rep_limit. While it is >= rep_limit (more than two thirds of the recent tokens repeat: a list, a table,
+    // an enumeration) the round is exact: there one kept token is enough to start a loop the model then continues by itself.
+    int32_t rep_limit = 0;           // 0 = this rule is off
+    int32_t rep_score = 0;           // in/out
+    int32_t rep_exact_rounds = 0;    // rounds this run() made exact by the rule (out)
 };
 
 // Host-GPU shared control block allocated in pinned mapped memory.
@@ -204,7 +221,65 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
     const int32_t arg_i = (lane < kBlockSize) ? d_argmax_ids[lane] : 0;
     const int32_t dft_next = (lane < kDraftOffer) ? d_df_ids[lane + 1] : -1;
     const uint32_t mismatch_mask = __ballot_sync(0xFFFFFFFFu, (lane < kDraftOffer) && (arg_i != dft_next));
-    const int32_t acc = (mismatch_mask == 0u) ? kDraftOffer : (__ffs(static_cast<int>(mismatch_mask)) - 1);
+    int32_t acc = (mismatch_mask == 0u) ? kDraftOffer : (__ffs(static_cast<int>(mismatch_mask)) - 1);
+
+    // Margin acceptance, the rules of the host loop: after the exact prefix a drafted token that is not the model's own choice is
+    // kept if its logit is within the margin, it is not EOS/EOT, enough own-choice tokens followed the last kept one, and it does
+    // not complete a 4-token sequence the answer already holds. Every lane runs this; the repeat scan is spread over the lanes.
+    const float margin0 = state->margin;
+    const int32_t hist_n0 = state->hist_n;
+    int32_t since = state->margin_since + acc, kept = 0;
+    if (margin0 > 0.0f) {
+        int32_t* hist = state->hist;
+        const int32_t total = state->hist_base + hist_n0;
+        const int32_t rep_limit = state->rep_limit;
+        const bool rep_exact = rep_limit > 0 && state->rep_score >= rep_limit;
+        const float margin = (total >= 10000 || rep_exact) ? 0.0f : (total >= 3000 ? fminf(margin0, 1.0f) : margin0);
+        if (lane < kDraftOffer) hist[hist_n0 + lane] = dft_next;   // the guard at position p reads the p drafted tokens before it
+        __syncwarp();
+        const float* gap = state->gap;
+        const int32_t cooldown = state->margin_cooldown, eos = state->eos_id, eot = state->eot_id;
+        while (margin > 0.0f && acc < kDraftOffer) {
+            const int32_t d = d_df_ids[acc + 1];
+            if (d != d_argmax_ids[acc]) {
+                if (since < cooldown || d == eos || d == eot || !(gap[acc] <= margin)) break;
+                const int32_t m = hist_n0 + acc;
+                bool hit = false;
+                if (m >= 4) {
+                    const int32_t a = hist[m - 3], b = hist[m - 2], c = hist[m - 1];
+                    for (int32_t i = (m > 8192 ? m - 8192 : 0) + lane; i + 3 < m; i += 32) {
+                        if (hist[i] == a && hist[i + 1] == b && hist[i + 2] == c && hist[i + 3] == d) hit = true;
+                    }
+                }
+                if (__any_sync(0xFFFFFFFFu, hit)) break;
+                since = 0;
+                ++kept;
+            } else {
+                ++since;
+            }
+            ++acc;
+        }
+        if (rep_limit > 0) {   // the score over the acc + 1 tokens this round writes
+            int32_t score = state->rep_score;
+            for (int32_t j = 0; j <= acc; ++j) {
+                const int32_t m = hist_n0 + j;
+                const int32_t d = j < acc ? d_df_ids[j + 1] : d_argmax_ids[acc < kBlockSize ? acc : kBlockSize - 1];
+                bool hit = false;
+                if (m >= 4) {
+                    const int32_t a = hist[m - 3], b = hist[m - 2], c = hist[m - 1];
+                    for (int32_t i = (m > 8192 ? m - 8192 : 0) + lane; i + 3 < m; i += 32) {
+                        if (hist[i] == a && hist[i + 1] == b && hist[i + 2] == c && hist[i + 3] == d) hit = true;
+                    }
+                }
+                score += __any_sync(0xFFFFFFFFu, hit) ? 1 : -2;
+                score = score < 0 ? 0 : (score > 2 * rep_limit ? 2 * rep_limit : score);
+            }
+            if (lane == 0) {
+                state->rep_score = score;
+                if (rep_exact) state->rep_exact_rounds += 1;
+            }
+        }
+    }
 
     if (lane == 0) {
         const int32_t old_pos = state->pos;
@@ -227,7 +302,7 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
         int32_t last_tok = state->anchor_id;
         int32_t hit_stop = 0;
         for (int32_t i = 0; i < limit; ++i) {
-            const int32_t tok = d_argmax_ids[i];
+            const int32_t tok = (i < acc) ? d_df_ids[i + 1] : d_argmax_ids[i];   // an accepted drafted token, then the model's own
             out_toks[prod + i] = tok;
             last_tok = tok;
             ++emitted;
@@ -256,6 +331,12 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
         state->accepted_total += retained_acc;
         state->offered_total += offer_cap;
         if (hit_stop) state->stopped = 1;
+        if (margin0 > 0.0f) {
+            if (emitted > acc) state->hist[hist_n0 + acc] = last_tok;
+            state->hist_n = hist_n0 + emitted;
+            state->margin_since = since + (emitted > acc ? 1 : 0);
+            state->margin_kept += kept;
+        }
 
         // Flush emitted token writes to system memory before publishing updated count to host.
         __threadfence_system();
@@ -274,6 +355,7 @@ __global__ void __launch_bounds__(32) k_cond_verify_and_publish(
             rounds_ok &&
             (next_rem >= min_rem) &&
             (next_prod < max_out) &&
+            (margin0 <= 0.0f || hist_n0 + emitted + 2 * kBlockSize <= state->hist_cap) &&
             (next_pos + kBlockSize <= pos_limit);
         cudaGraphSetConditional(repeat_handle, keep_going ? 1u : 0u);
     }

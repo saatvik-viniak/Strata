@@ -403,6 +403,18 @@ inline uint16_t f32_to_bf16_rne_host(float v) noexcept {
 }
 #endif
 
+// Runs f(begin, end) over [0, n) on up to n_threads threads.
+template <class F>
+void parallel_rows(int n, int n_threads, F&& f) {
+    const int workers = std::max(1, std::min(n_threads, n));
+    if (workers <= 1) { f(0, n); return; }
+    std::vector<std::thread> pool;
+    pool.reserve(static_cast<size_t>(workers));
+    const int per = (n + workers - 1) / workers;
+    for (int i = 0; i * per < n; ++i) pool.emplace_back([&f, i, per, n] { f(i * per, std::min(n, (i + 1) * per)); });
+    for (auto& t : pool) t.join();
+}
+
 void linear_batch(const RawTensor& w, const float* bias, const float* x, float* y, int T, int n_threads,
                   bool use_gpu = false, bool x_staged = false) {
     const int N = w.n_out;
@@ -736,9 +748,10 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
     const float* pw0 = Impl::as_f32(impl_->patch_w0, "patch_w0");
     const float* pw1 = impl_->patch_w1.data ? Impl::as_f32(impl_->patch_w1, "patch_w1") : nullptr;
     std::vector<float> x(static_cast<size_t>(n_patches) * H, 0.0f);
-    std::vector<float> patch_buf(static_cast<size_t>(patch_k));
 
-    for (int py = 0; py < grid; ++py) {
+    parallel_rows(grid, n_threads, [&](int py0, int py1) {
+    std::vector<float> patch_buf(static_cast<size_t>(patch_k));
+    for (int py = py0; py < py1; ++py) {
         for (int px = 0; px < grid; ++px) {
             const int pid = py * grid + px;
             for (int c = 0; c < 3; ++c) {
@@ -760,6 +773,7 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
             }
         }
     }
+    });
 
     // Add learned position embeddings (bilinearly interpolated from 32x32 if grid != 32)
     const int pos_n = impl_->pos_embd.n_out;
@@ -802,41 +816,47 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
                      x.data(), n_patches, H, impl_->eps);
 
     const float attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+    const int half_d = head_dim >> 1;
+    const int qtr_d = half_d >> 1;
+    std::vector<float> rope_cs(static_cast<size_t>(grid) * qtr_d * 2);   // [position - 1][i] = cos, sin
+    for (int pos = 0; pos < grid; ++pos) {
+        for (int i = 0; i < qtr_d; ++i) {
+            const float a = static_cast<float>(pos + 1) * std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
+            rope_cs[(static_cast<size_t>(pos) * qtr_d + i) * 2] = std::cos(a);
+            rope_cs[(static_cast<size_t>(pos) * qtr_d + i) * 2 + 1] = std::sin(a);
+        }
+    }
     for (int l = 0; l < impl_->n_layers; ++l) {
         const auto& lw = impl_->layers[l];
-        layer_norm_batch(x.data(), Impl::as_f32(lw.ln1_w, "ln1_w"),
-                         Impl::as_f32(lw.ln1_b, "ln1_b"),
-                         norm.data(), n_patches, H, impl_->eps);
+        parallel_rows(n_patches, n_threads, [&](int t0, int t1) {
+            layer_norm_batch(x.data() + static_cast<size_t>(t0) * H, Impl::as_f32(lw.ln1_w, "ln1_w"), Impl::as_f32(lw.ln1_b, "ln1_b"),
+                             norm.data() + static_cast<size_t>(t0) * H, t1 - t0, H, impl_->eps);
+        });
         const bool gpu_on = use_gpu_;
         linear_batch(lw.q_w, Impl::as_f32(lw.q_b, "q_b"), norm.data(), q.data(), n_patches, n_threads, gpu_on, false);
         linear_batch(lw.k_w, Impl::as_f32(lw.k_b, "k_b"), norm.data(), k.data(), n_patches, n_threads, gpu_on, true);
         linear_batch(lw.v_w, Impl::as_f32(lw.v_b, "v_b"), norm.data(), v.data(), n_patches, n_threads, gpu_on, true);
 
         // 2D RoPE (rope_base=10000): first half of head_dim uses 1-indexed width pos, second half uses height pos.
-        const int half_d = head_dim >> 1;
-        const int qtr_d = half_d >> 1;
         auto apply_rope_2d = [&](float* buf) {
-            for (int t = 0; t < n_patches; ++t) {
-                const float pos_w = static_cast<float>((t % grid) + 1);
-                const float pos_h = static_cast<float>((t / grid) + 1);
-                for (int hd = 0; hd < n_head; ++hd) {
-                    float* vptr = buf + static_cast<size_t>(t) * H + hd * head_dim;
-                    for (int i = 0; i < qtr_d; ++i) {
-                        const float freq = std::pow(10000.0f, -static_cast<float>(2 * i) / static_cast<float>(half_d));
-                        const float aw = pos_w * freq;
-                        const float cw = std::cos(aw), sw = std::sin(aw);
-                        const float x0 = vptr[2 * i], x1 = vptr[2 * i + 1];
-                        vptr[2 * i]     = x0 * cw - x1 * sw;
-                        vptr[2 * i + 1] = x0 * sw + x1 * cw;
-
-                        const float ah = pos_h * freq;
-                        const float ch = std::cos(ah), sh = std::sin(ah);
-                        const float y0 = vptr[half_d + 2 * i], y1 = vptr[half_d + 2 * i + 1];
-                        vptr[half_d + 2 * i]     = y0 * ch - y1 * sh;
-                        vptr[half_d + 2 * i + 1] = y0 * sh + y1 * ch;
+            parallel_rows(n_patches, n_threads, [&](int t0, int t1) {
+                for (int t = t0; t < t1; ++t) {
+                    const float* w = rope_cs.data() + static_cast<size_t>(t % grid) * qtr_d * 2;
+                    const float* hh = rope_cs.data() + static_cast<size_t>(t / grid) * qtr_d * 2;
+                    for (int hd = 0; hd < n_head; ++hd) {
+                        float* vptr = buf + static_cast<size_t>(t) * H + hd * head_dim;
+                        for (int i = 0; i < qtr_d; ++i) {
+                            const float cw = w[2 * i], sw = w[2 * i + 1], ch = hh[2 * i], sh = hh[2 * i + 1];
+                            const float x0 = vptr[2 * i], x1 = vptr[2 * i + 1];
+                            vptr[2 * i]     = x0 * cw - x1 * sw;
+                            vptr[2 * i + 1] = x0 * sw + x1 * cw;
+                            const float y0 = vptr[half_d + 2 * i], y1 = vptr[half_d + 2 * i + 1];
+                            vptr[half_d + 2 * i]     = y0 * ch - y1 * sh;
+                            vptr[half_d + 2 * i + 1] = y0 * sh + y1 * ch;
+                        }
                     }
                 }
-            }
+            });
         };
         apply_rope_2d(q.data());
         apply_rope_2d(k.data());
@@ -893,15 +913,22 @@ bool GlimmerVision::encode_image_file(const std::string& image_path, VisionImage
         }
 
         linear_batch(lw.out_w, Impl::as_f32(lw.out_b, "out_b"), attn_out.data(), branch.data(), n_patches, n_threads, gpu_on);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
+        parallel_rows(n_patches, n_threads, [&](int t0, int t1) {
+            for (size_t i = static_cast<size_t>(t0) * H; i < static_cast<size_t>(t1) * H; ++i) x[i] += branch[i];
+        });
 
-        layer_norm_batch(x.data(), Impl::as_f32(lw.ln2_w, "ln2_w"),
-                         Impl::as_f32(lw.ln2_b, "ln2_b"),
-                         norm.data(), n_patches, H, impl_->eps);
+        parallel_rows(n_patches, n_threads, [&](int t0, int t1) {
+            layer_norm_batch(x.data() + static_cast<size_t>(t0) * H, Impl::as_f32(lw.ln2_w, "ln2_w"), Impl::as_f32(lw.ln2_b, "ln2_b"),
+                             norm.data() + static_cast<size_t>(t0) * H, t1 - t0, H, impl_->eps);
+        });
         linear_batch(lw.ffn_up_w, Impl::as_f32(lw.ffn_up_b, "ffn_up_b"), norm.data(), ffn.data(), n_patches, n_threads, gpu_on);
-        for (float& val : ffn) val = gelu_f32(val);
+        parallel_rows(n_patches, n_threads, [&](int t0, int t1) {
+            for (size_t i = static_cast<size_t>(t0) * I; i < static_cast<size_t>(t1) * I; ++i) ffn[i] = gelu_f32(ffn[i]);
+        });
         linear_batch(lw.ffn_down_w, Impl::as_f32(lw.ffn_down_b, "ffn_down_b"), ffn.data(), branch.data(), n_patches, n_threads, gpu_on);
-        for (size_t i = 0; i < x.size(); ++i) x[i] += branch[i];
+        parallel_rows(n_patches, n_threads, [&](int t0, int t1) {
+            for (size_t i = static_cast<size_t>(t0) * H; i < static_cast<size_t>(t1) * H; ++i) x[i] += branch[i];
+        });
     }
 
     // Post-LN
