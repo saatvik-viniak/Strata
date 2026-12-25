@@ -30,6 +30,8 @@ bool attention(cublasHandle_t blas, const float* q, const __half* k, const __hal
                int sw_win, int ring_cap, float scale, cudaStream_t stream);
 // Tokens [0, tokens) of a Q4_1 KV cache as FP16 for attention(); the pointers stay valid until the next call.
 bool stage_q4_1(const void* cache_k, const void* cache_v, int tokens, int n_kv, const __half** k, const __half** v, cudaStream_t stream);
+// Tokens [0, tokens) of a Q4_0 KV cache as FP16 for attention(); same buffer lifetime as stage_q4_1().
+bool stage_q4_0(const void* cache_k, const void* cache_v, int tokens, int n_kv, const __half** k, const __half** v, cudaStream_t stream);
 
 // For tests and tuning: force the warps per CTA of the following project() calls (0 = the measured count), read the measured
 // count of a shape, and how many CTAs of the T <= 16 kernel fit on one SM.

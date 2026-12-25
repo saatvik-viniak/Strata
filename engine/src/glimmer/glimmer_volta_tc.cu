@@ -770,6 +770,24 @@ __global__ void k_stage_q4_1(const uint8_t* __restrict__ ck, const uint8_t* __re
     }
 }
 
+// Q4_0 KV cache (18 bytes per 32 values: FP16 scale, 16 bytes of nibbles; low nibbles first, value = (nibble - 8) * scale) -> FP16
+__global__ void k_stage_q4_0(const uint8_t* __restrict__ ck, const uint8_t* __restrict__ cv, half* __restrict__ k, half* __restrict__ v,
+                             size_t blocks) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * 256 + threadIdx.x; i < blocks * 2; i += static_cast<size_t>(gridDim.x) * 256) {
+        const size_t blk = i >> 1;
+        const uint8_t* src = ((i & 1) ? cv : ck) + blk * 18;
+        half* dst = ((i & 1) ? v : k) + blk * 32;
+        const float d = __half2float(*reinterpret_cast<const half*>(src));
+        // 18-byte blocks are not 4-byte aligned, so read the nibble bytes one by one.
+#pragma unroll
+        for (int g = 0; g < 16; ++g) {
+            const uint8_t qb = src[2 + g];
+            dst[g] = __float2half(static_cast<float>(static_cast<int>(qb & 15u) - 8) * d);
+            dst[16 + g] = __float2half(static_cast<float>(static_cast<int>(qb >> 4) - 8) * d);
+        }
+    }
+}
+
 template <class T>
 bool room(T*& p, size_t bytes) {
     if (p) return true;
@@ -908,21 +926,38 @@ bool project_gemm(cublasHandle_t blas, int qt, const void* W, const __half* x, f
     return cudaGetLastError() == cudaSuccess;
 }
 
+// Grows the FP16 staging buffers to hold at least tokens rows; false when the card has no room (caller falls back).
+static bool ensure_stage(int tokens, size_t per_tok) {
+    if (static_cast<size_t>(tokens) <= sc.stage_tokens) return true;
+    if (sc.sk) cudaFree(sc.sk);
+    if (sc.sv) cudaFree(sc.sv);
+    sc.sk = sc.sv = nullptr;
+    sc.stage_tokens = 0;
+    size_t want = 16384;
+    while (want < static_cast<size_t>(tokens)) want *= 2;
+    if (!room(sc.sk, want * per_tok * 2) || !room(sc.sv, want * per_tok * 2)) return false;
+    sc.stage_tokens = want;
+    return true;
+}
+
 bool stage_q4_1(const void* cache_k, const void* cache_v, int tokens, int n_kv, const __half** k, const __half** v, cudaStream_t st) {
     if (!on_device() || tokens <= 0) return false;
     const size_t per_tok = static_cast<size_t>(n_kv) * kHeadDim;
-    if (static_cast<size_t>(tokens) > sc.stage_tokens) {
-        if (sc.sk) cudaFree(sc.sk);
-        if (sc.sv) cudaFree(sc.sv);
-        sc.sk = sc.sv = nullptr;
-        sc.stage_tokens = 0;
-        size_t want = 16384;
-        while (want < static_cast<size_t>(tokens)) want *= 2;
-        if (!room(sc.sk, want * per_tok * 2) || !room(sc.sv, want * per_tok * 2)) return false;
-        sc.stage_tokens = want;
-    }
+    if (!ensure_stage(tokens, per_tok)) return false;
     const size_t blocks = static_cast<size_t>(tokens) * per_tok / 32;
     k_stage_q4_1<<<static_cast<unsigned>(std::min<size_t>((blocks * 2 + 255) / 256, 4096)), 256, 0, st>>>(
+        static_cast<const uint8_t*>(cache_k), static_cast<const uint8_t*>(cache_v), sc.sk, sc.sv, blocks);
+    *k = sc.sk;
+    *v = sc.sv;
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool stage_q4_0(const void* cache_k, const void* cache_v, int tokens, int n_kv, const __half** k, const __half** v, cudaStream_t st) {
+    if (!on_device() || tokens <= 0) return false;
+    const size_t per_tok = static_cast<size_t>(n_kv) * kHeadDim;
+    if (!ensure_stage(tokens, per_tok)) return false;
+    const size_t blocks = static_cast<size_t>(tokens) * per_tok / 32;
+    k_stage_q4_0<<<static_cast<unsigned>(std::min<size_t>((blocks * 2 + 255) / 256, 4096)), 256, 0, st>>>(
         static_cast<const uint8_t*>(cache_k), static_cast<const uint8_t*>(cache_v), sc.sk, sc.sv, blocks);
     *k = sc.sk;
     *v = sc.sv;

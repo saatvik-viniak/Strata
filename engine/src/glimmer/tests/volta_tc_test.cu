@@ -109,6 +109,38 @@ static bool attn_test(cublasHandle_t h) {
         std::printf("Q4_1 staging: %s, %d wrong values of %zu\n", ran ? "ran" : "REFUSED", bad, gk.size() * 2);
         ok = ok && ran && bad == 0;
     }
+    {   // Q4_0 staging
+        const int tokens = 777, n_kv = 2, blocks = tokens * n_kv * 4;
+        std::vector<uint8_t> ck(size_t(blocks) * 18), cv(ck.size());
+        for (auto* c : {&ck, &cv})
+            for (int b = 0; b < blocks; ++b) {
+                const __half d = __float2half(0.01f + 0.001f * (r() % 100));
+                std::memcpy(&(*c)[size_t(b) * 18], &d, 2);
+                for (int i = 0; i < 16; ++i) (*c)[size_t(b) * 18 + 2 + i] = uint8_t(r());
+            }
+        uint8_t *dk, *dv;
+        cudaMalloc(&dk, ck.size()); cudaMalloc(&dv, cv.size());
+        cudaMemcpy(dk, ck.data(), ck.size(), cudaMemcpyHostToDevice); cudaMemcpy(dv, cv.data(), cv.size(), cudaMemcpyHostToDevice);
+        const __half *sk, *sv;
+        const bool ran = glimmer::volta_tc::stage_q4_0(dk, dv, tokens, n_kv, &sk, &sv, 0);
+        std::vector<__half> gk(size_t(blocks) * 32), gv(gk.size());
+        int bad = 0;
+        if (ran) {
+            cudaMemcpy(gk.data(), sk, gk.size() * 2, cudaMemcpyDeviceToHost); cudaMemcpy(gv.data(), sv, gv.size() * 2, cudaMemcpyDeviceToHost);
+            for (int w = 0; w < 2; ++w)
+                for (int b = 0; b < blocks; ++b) {
+                    const uint8_t* s = &(w ? cv : ck)[size_t(b) * 18];
+                    __half d; std::memcpy(&d, s, 2);
+                    for (int e = 0; e < 32; ++e) {
+                        const int nib = (s[2 + (e & 15)] >> (e >= 16 ? 4 : 0)) & 15;
+                        const float want = __half2float(__float2half(float(nib - 8) * __half2float(d)));
+                        if (__half2float((w ? gv : gk)[size_t(b) * 32 + e]) != want) ++bad;
+                    }
+                }
+        }
+        std::printf("Q4_0 staging: %s, %d wrong values of %zu\n", ran ? "ran" : "REFUSED", bad, gk.size() * 2);
+        ok = ok && ran && bad == 0;
+    }
     return ok;
 }
 

@@ -4293,6 +4293,8 @@ struct GlimmerEngine::Impl {
                 have = true;
             } else if (lkv == KvMode::Q4_1 && kv_cap <= 0) {
                 have = volta_tc::stage_q4_1(w.cache_k8[l], w.cache_v8[l], host_pos0 + T, cfg.n_kv, &ak, &av, w.stream);
+            } else if (lkv == KvMode::Q4_0 && kv_cap <= 0) {
+                have = volta_tc::stage_q4_0(w.cache_k8[l], w.cache_v8[l], host_pos0 + T, cfg.n_kv, &ak, &av, w.stream);
             }
             if (have && volta_tc::attention(w.cublas, w.q, ak, av, w.attn_out, host_pos0, T, cfg.n_head, cfg.n_kv, sw_win, kv_cap, attn_scale,
                                             w.stream)) {
