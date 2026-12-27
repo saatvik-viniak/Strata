@@ -2699,7 +2699,8 @@ class StrataEngine:
                     # starts GEN and is then promoted to a BGEN slot, re-prefilling its prompt a second time.
                     # Another encode in flight (or a waiting/active slot) is already proof of a burst.
                     if getattr(self, "_encode_pending", 0) <= 0:
-                        time.sleep(0.05)
+                        if cancel.wait(0.05):
+                            return
                         with self.slot_cv:
                             alone = not any(self.slot_busy) and self.waiting == 0
                         solo = (alone and left > 1 and not (not embeddings and self._turn_in_slot(prompt))

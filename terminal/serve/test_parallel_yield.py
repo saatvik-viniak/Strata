@@ -816,6 +816,33 @@ class GlimmerSingleSlotAndByieldTest(unittest.TestCase):
         self.assertEqual(eng.slot_claims, set())
         self.assertEqual(eng.slot_busy, [False, False])
 
+    def test_glimmer_cancel_during_burst_grace_does_not_admit(self):
+        from serve import server
+
+        eng, svc, _ = self._start_glimmer(parallel=2)
+        ids = svc.tok.encode("TAG=CANCELLED hi")
+        cancel = threading.Event()
+        grace = []
+
+        def cancel_in_grace(timeout):
+            if timeout == 0.05:
+                grace.append(timeout)
+                cancel.set()
+                return True
+            return False
+
+        # Inject a disconnect during the grace period without depending on thread scheduling.
+        with mock.patch.object(server, "time", wraps=time) as clock, \
+                mock.patch.object(cancel, "wait", side_effect=cancel_in_grace), \
+                mock.patch.object(eng, "_send", wraps=eng._send) as send:
+            clock.sleep.side_effect = cancel_in_grace
+            self.assertEqual(list(eng.generate_batched(ids, 16, {}, cancel)), [])
+        self.assertEqual(grace, [0.05])
+        send.assert_not_called()
+        self.assertFalse(eng.ctl.locked())
+        self.assertEqual(eng.slot_busy, [False, False])
+        self.assertEqual(eng.slot_claims, set())
+
     def test_inkling_single_slot_and_non_glimmer_byield_unchanged(self):
         from serve import server
         ink = object.__new__(server.StrataEngine)
